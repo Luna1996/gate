@@ -1,6 +1,6 @@
 import package::bindings::{g, grid_descs, inst_bvh, lod_diag};
 import package::brickmap::{Grid, sample_brickmap, ts};
-import package::common::{CHUNK_INDEX_CAP, CHUNK_SIZE, INDEX_ENTRY_EMPTY, MAX_LEVEL, NODE_FIXED_WORDS, face_normal_from_index};
+import package::common::{CHUNK_INDEX_CAP, CHUNK_SIZE, FLAGS_FLUID, FLAGS_TRANSMISSIVE, INDEX_ENTRY_EMPTY, MAX_LEVEL, NODE_FIXED_WORDS, face_normal_from_index, palette_flags};
 import package::trace::{MediumRay, UnifiedHit, make_grid, trace_grid, diag_ray, DIAG_NEAR_CALLS,
   DIAG_LEAF_ITER, DIAG_LEAF_MARCH, DIAG_BVH_NODES, DIAG_FAR_ITERS, DIAG_FAR_TRACES};
 
@@ -60,16 +60,16 @@ fn voxel_normal(g: Grid, voxel: vec3<i32>, face_id: u32, face_n: vec3<f32>) -> v
   return normalize(lw);
 }
 
-fn nb_solid_fast(leaf: u32, leaf_pal: u32, mask: u64, c: vec3<i32>, off: vec3<i32>) -> f32 {
+fn nb_solid_fast(base: u32, leaf: u32, leaf_pal: u32, mask: u64, c: vec3<i32>, off: vec3<i32>) -> f32 {
   let n = c + off;
   if (any(n < vec3<i32>(0)) || any(n > vec3<i32>(3))) { return -1.0; }
   let idx = u32(n.z * 16 + n.y * 4 + n.x);
   if ((mask & (u64(1) << idx)) != u64(0)) {
     let w = ts(leaf + NODE_FIXED_WORDS + (idx >> 1u));
     let v = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-    return select(0.0, 1.0, v != 0u);
+    return normal_solid(base, v);
   }
-  return select(0.0, 1.0, leaf_pal != 0u);
+  return normal_solid(base, leaf_pal);
 }
 
 fn leaf_brick_of(g: Grid, voxel: vec3<i32>) -> u32 {
@@ -124,12 +124,12 @@ fn voxel_normal_fast(g: Grid, voxel: vec3<i32>, face_id: u32, face_n: vec3<f32>)
   let leaf_pal = ts(leaf + 2u) & 0xFFFFu;
   let m = ((voxel % vec3<i32>(i32(CHUNK_SIZE))) + vec3<i32>(i32(CHUNK_SIZE))) % vec3<i32>(i32(CHUNK_SIZE));
   let c = m & vec3<i32>(3);
-  let xp = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(1, 0, 0));
-  let xm = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(-1, 0, 0));
-  let yp = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(0, 1, 0));
-  let ym = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(0, -1, 0));
-  let zp = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(0, 0, 1));
-  let zm = nb_solid_fast(leaf, leaf_pal, mask, c, vec3<i32>(0, 0, -1));
+  let xp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(1, 0, 0));
+  let xm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(-1, 0, 0));
+  let yp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 1, 0));
+  let ym = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, -1, 0));
+  let zp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, 1));
+  let zm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, -1));
   if (any(vec3<f32>(xp, yp, zp) < vec3<f32>(0.0)) || any(vec3<f32>(xm, ym, zm) < vec3<f32>(0.0))) {
     return voxel_normal(g, voxel, face_id, face_n);
   }
@@ -365,8 +365,14 @@ fn trace_scene(g0: Grid, origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f
   return best;
 }
 
+fn normal_solid(base: u32, pal: u32) -> f32 {
+  if (pal == 0u) { return 0.0; }
+  let flags = palette_flags(base, pal);
+  return select(1.0, 0.0, (flags & (FLAGS_FLUID | FLAGS_TRANSMISSIVE)) != 0u);
+}
+
 fn world_solid(g: Grid, voxel: vec3<i32>) -> bool {
-  return sample_brickmap(g, voxel) != 0u;
+  return normal_solid(g.palette_base, sample_brickmap(g, voxel)) != 0.0;
 }
 
 fn camera_solid_pal(origin_voxel: vec3<f32>) -> u32 {
@@ -545,6 +551,14 @@ fn world_trace_glass_path(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, stop_on
     medium_one(gi, origin, dir, t_cap, t_lo, stop_on_air, &best, &best_t, tint);
     shell = max(shell, coverage_r_of(gi));
   }
+  return best;
+}
+
+fn world_trace_glass_grid(g: Grid, origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
+                          stop_on_air: bool, tint: ptr<function, vec3<f32>>) -> WorldHit {
+  var best = world_miss();
+  var best_t = 1e+30;
+  medium_one(g, origin, dir, max_t, 0.0, stop_on_air, &best, &best_t, tint);
   return best;
 }
 

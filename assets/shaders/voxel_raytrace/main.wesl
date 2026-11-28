@@ -10,7 +10,7 @@ import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin
 import package::brickmap::{Grid, sample_brickmap};
 import package::trace::{LOD_DIAG, diag_sampled, make_grid, medium_of};
 import package::volumetric::{cloud_render, cloud_sun_shadow, godray_pass_blur_a, godray_pass_blur_b, godray_pass_mask, godray_sample_bilinear, sky_ambient, sky_primary, sky_scatter};
-import package::world::{voxel_normal_fast, WorldHit, camera_solid_pal, face_normal_world, surface_offset, vol_tint_color, voxel_at_point, voxel_center_world, voxel_normal, world_cfg_full, world_cfg_primary, world_cfg_reflect, world_miss, world_raycast, world_trace_glass_path, world_trace_medium_scene, world_trace_water};
+import package::world::{voxel_normal_fast, WorldHit, camera_solid_pal, face_normal_world, surface_offset, vol_tint_color, voxel_at_point, voxel_center_world, voxel_normal, world_cfg_full, world_cfg_primary, world_cfg_reflect, world_miss, world_raycast, world_trace_glass_grid, world_trace_glass_path, world_trace_medium_scene};
 
 @compute @workgroup_size(8, 8, 1)
 fn beam_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -253,6 +253,21 @@ fn trace_glass(origin_voxel: vec3<f32>, dir_voxel: vec3<f32>, max_t: f32,
   let dir_out = select(dir_in, dir_bent, GLASS_EXIT_BEND && quality >= 2u);
   let outer = world_trace_glass_path(inner.point + (dir_out - n_out) * GLASS_EPS, dir_out, max_t, false, &tint);
   return GlassOut(outer, tint, vec3<f32>(0.0), dir_out);
+}
+
+fn trace_glass_water(origin_voxel: vec3<f32>, dir_voxel: vec3<f32>, max_t: f32,
+                     entry_n: vec3<f32>, entry_ior: f32, quality: u32, obj_id: i32) -> GlassOut {
+  var tint = vec3<f32>(1.0);
+  let eta_in = 1.0 / entry_ior;
+  let ci_in = clamp(dot(-dir_voxel, entry_n), 0.0, 1.0);
+  let k_in = 1.0 - eta_in * eta_in * (1.0 - ci_in * ci_in);
+  var dir_in = dir_voxel;
+  if (quality >= 2u) {
+    dir_in = normalize(eta_in * dir_voxel + (eta_in * ci_in - sqrt(max(k_in, 0.0))) * entry_n);
+  }
+  let g = make_grid(u32(obj_id + 1));
+  let inner = world_trace_glass_grid(g, origin_voxel + dir_in * GLASS_EPS, dir_in, max_t, false, &tint);
+  return GlassOut(inner, tint, vec3<f32>(0.0), dir_in);
 }
 
 fn write_output(coord: vec2<i32>, col: vec3<f32>) {
@@ -520,23 +535,23 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
         if (glass_q >= 2u) {
           dir_in = normalize(eta_in * inc + (eta_in * ci_in - sqrt(max(k_in, 0.0))) * fnn);
         }
-        var tint = vec3<f32>(1.0);
         let turb = max(water_u.color.a, 1.0e-4);
         let sigma = vec3<f32>(turb, turb * 0.4, turb * 0.2);
-        let optical_t = log(255.0) / turb + 24.0;
-        let t_cap = min(frustum_length, min(WATER_PROBE_T, optical_t));
-        let probe = world_trace_water(f_face + dir_in * GLASS_EPS, dir_in,
-                                      t_cap, first.obj_id, &tint);
-        if (probe.hit) {
-          through = tint * exp(-max(probe.t, 0.0) * sigma);
-          best = probe;
-          *best_out = probe;
+        let depth_cap = 128.0;
+        let t_cap = min(frustum_length, min(WATER_PROBE_T, depth_cap / max(-dir_in.y, 0.05)));
+        let g = trace_glass_water(f_face, -fv, t_cap, fnn, ior, glass_q, first.obj_id);
+        if (g.ray.hit) {
+          let depth = max(f_face.y - g.ray.point.y, 0.0);
+          let fade = 1.0 - smoothstep(depth_cap - 32.0, depth_cap, depth);
+          through = g.tint * exp(-depth * sigma) * fade;
+          best = g.ray;
+          *best_out = g.ray;
         } else {
           through = vec3<f32>(0.0);
           best = world_miss();
           *best_out = world_miss();
         }
-        sky_dir = dir_in;
+        sky_dir = g.dir;
         through_transmission = true;
         glass_w = fres_w;
       } else {
@@ -1272,6 +1287,7 @@ fn dda_glass(@builtin(global_invocation_id) gid: vec3<u32>,
     let dir_voxel = normalize(diff_world);
     let first = dda_hit_unpack(raw, origin_voxel, dir_voxel);
     if ((palette_flags(first.palette_base, first.pal) & FLAGS_TRANSMISSIVE) == 0u) { continue; }
+    let fluid = (palette_flags(first.palette_base, first.pal) & FLAGS_FLUID) != 0u;
     let uv = (vec2<f32>(f32(coord.x), f32(coord.y)) + vec2<f32>(0.5))
            / vec2<f32>(f32(size.x), f32(size.y));
     let n_hint = textureLoad(dda_nrm, coord).xyz;
@@ -1285,10 +1301,10 @@ fn dda_glass(@builtin(global_invocation_id) gid: vec3<u32>,
     dlss_store_inputs(coord, first, dir_voxel);
     write_output(coord, col);
     if (gi_enabled() && gi_u.params.y > 0.0) {
-      if (((light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u) >= 2u) {
-        dda_hit_record(pgid, size, first, origin_voxel);
-      } else {
+      if (fluid || ((light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u) < 2u) {
         dda_hit_record(pgid, size, best, origin_voxel);
+      } else {
+        dda_hit_record(pgid, size, first, origin_voxel);
       }
     }
   }
