@@ -554,6 +554,22 @@ fn irc_resolve_slot(s: u32) {
   }
   atomicAdd(&gi_stats[GI_STAT_IRC_LIVE], 1u);
 
+  if (wq == 0u) {
+    let stat0 = irc_stat_unpack(atomicLoad(&irc[b + IRC_W_RV]));
+    var het0 = stat0.het;
+    let hq0 = atomicExchange(&irc[b + IRC_W_HET], 0u);
+    let hn0 = hq0 >> 28u;
+    if (hn0 >= IRC_HET_MIN) {
+      let md0 = f32(hq0 & 0x3FFFu) / (1023.0 * f32(hn0));
+      let ms0 = f32((hq0 >> 14u) & 0x3FFFu) / (4092.0 * f32(hn0));
+      het0 = mix(het0, max(md0 - IRC_HET_K * ms0, 0.0), IRC_HET_ALPHA);
+    } else {
+      het0 = het0 * (1.0 - IRC_HET_ALPHA);
+    }
+    atomicStore(&irc[b + IRC_W_RV], irc_stat_pack(IrcStat(stat0.rv_now, stat0.rv_mean, het0)));
+    return;
+  }
+
   let ev_count = min(atomicLoad(&lt_event[0]), LT_EVENT_CAP);
   var n = min(bitcast<f32>(atomicLoad(&irc[b + IRC_W_N])) * gi_u.misc.z, gi_u.params.w);
   if (ev_count > 0u) {

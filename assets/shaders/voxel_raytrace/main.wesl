@@ -1020,7 +1020,7 @@ fn dlss_store_inputs(coord: vec2<i32>, hit: WorldHit, dir: vec3<f32>) {
   textureStore(dlss_depth_tex, coord, vec4<f32>(z, 0.0, 0.0, 0.0));
 }
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn dda_visible(@builtin(global_invocation_id) gid: vec3<u32>,
                @builtin(local_invocation_index) lid: u32) {
   if (lid == 0u) {
@@ -1136,6 +1136,11 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p_center = voxel_center_world(g, voxel);
   let cloud_shadow = cloud_sun_shadow(p_center, sun_dir);
   if ((palette_flags(g.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
+    if ((palette_flags(g.palette_base, pal) & FLAGS_FLUID) != 0u) {
+      shadow_store(coord, vec3<f32>(1.0));
+      glass_push(u32(coord.y) * size.x + u32(coord.x));
+      return;
+    }
     var vis = vec3<f32>(0.0);
     if (normals_on) {
       let n = textureLoad(dda_nrm, coord).xyz;
@@ -1318,7 +1323,7 @@ fn gi_light_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const RES_SPATIAL_TAPS: u32 = 0u;
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
   let size = textureDimensions(dda_hit);
@@ -1392,7 +1397,7 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   res_store_tmp(idx, r);
 }
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn gi_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
   let size = textureDimensions(dda_hit);
@@ -1418,7 +1423,7 @@ fn gi_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
   res_store_cur(idx, res_finish(r));
 }
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn gi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
   let size = textureDimensions(dda_hit);

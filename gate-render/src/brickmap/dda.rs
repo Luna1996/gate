@@ -11,6 +11,8 @@ pub const BLIT_SHADER_ASSET_PATH: &str = "shaders/blit.wgsl";
 
 pub const DDA_WORKGROUP_SIZE: u32 = 8;
 
+pub const DDA_WORKGROUP_2D: u32 = 16;
+
 #[derive(Resource, Clone, Copy, Debug, PartialEq, ExtractResource)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct RenderScale {
@@ -2141,6 +2143,8 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
 
   let gx = scale.size.x.div_ceil(DDA_WORKGROUP_SIZE);
   let gy = scale.size.y.div_ceil(DDA_WORKGROUP_SIZE);
+  let vx = scale.size.x.div_ceil(DDA_WORKGROUP_2D);
+  let vy = scale.size.y.div_ceil(DDA_WORKGROUP_2D);
   let sun_div = crate::wesl_consts::gi_consts().sun_div.max(1);
   let sx = scale.size.x.div_ceil(sun_div).div_ceil(DDA_WORKGROUP_SIZE);
   let sy = scale.size.y.div_ceil(sun_div).div_ceil(DDA_WORKGROUP_SIZE);
@@ -2275,7 +2279,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
             refl_write: refl_write_bg,
           },
         );
-        pass.dispatch_workgroups(gx, gy, 1);
+        pass.dispatch_workgroups(vx, vy, 1);
       },
     );
     crate::profiler::gpu_compute_pass(
@@ -2389,8 +2393,8 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
 
   if gi_on {
     let gi_size = aux.as_ref().map(|a| a.gi_size).unwrap_or(UVec2::ONE);
-    let ggx = gi_size.x.div_ceil(DDA_WORKGROUP_SIZE);
-    let ggy = gi_size.y.div_ceil(DDA_WORKGROUP_SIZE);
+    let ggx = gi_size.x.div_ceil(DDA_WORKGROUP_2D);
+    let ggy = gi_size.y.div_ceil(DDA_WORKGROUP_2D);
     if let Some(stats) = bg4.stats_buffer() {
       ctx.command_encoder().clear_buffer(stats, 0, None);
     }
