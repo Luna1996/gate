@@ -10,27 +10,27 @@
 ## 构建 / 运行
 
 - **本仓库禁止 debug 构建**：`gate-*/build.rs` 会在 `PROFILE=debug` 时 panic。使用 `build-fast` / `balance` / `run-fast`；不再维护自定义 `release` profile。
-- 默认 Build Task（`Ctrl+Shift+B`）是 `build-gate-app-fast`，走 **DLSS/MSVC 路径**：
+- 默认构建走 **DLSS/MSVC 路径**：
   ```bash
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-dlss.ps1 -Profile build-fast
+  sh tools/build-dlss.sh build-fast
   ```
-  产物 `target/x86_64-pc-windows-msvc/build-fast/gate-app.exe`（`--features dlss --target x86_64-pc-windows-msvc`）。依赖自检、vcvars 工具集发现、`nvngx_dlss.dll` 落位都在脚本里；首次运行自动下载 `deps/`（gitignored：DLSS SDK v310.9.1 最小集 + libclang 23.1.6），之后全走缓存。
-- 不带 DLSS 的本机构建用 `build-gate-app-fast-gnu` 任务（`cargo build --profile build-fast -p gate-app`），产物 `target/build-fast/gate-app.exe`。三套产物目录互不复用：`target/build-fast`（gnu）、`target/x86_64-pc-windows-msvc/{build-fast,balance,run-fast}`（DLSS）。
+  产物 `target/x86_64-pc-windows-msvc/build-fast/gate-app.exe`（`--features dlss --target x86_64-pc-windows-msvc`）。依赖自检、vcvars 工具集发现、`nvngx_dlss.dll` 落位都在脚本里；首次运行自动下载 `deps/`（gitignored：DLSS SDK v310.9.1 最小集 + libclang 23.1.6），之后全走缓存。`--run` 构建后直接启动，`--gnu` 走本机 toolchain。
+- 不带 DLSS 的本机构建用 `cargo build --profile build-fast -p gate-app`，产物 `target/build-fast/gate-app.exe`。三套产物目录互不复用：`target/build-fast`（gnu）、`target/x86_64-pc-windows-msvc/{build-fast,balance,run-fast}`（DLSS）。
 - 三种构建 profile：`build-fast` 是默认与性能测试档，`balance` 暂保留，`run-fast` 仅用于最终打包：
 
-  **`build-fast`：编译优先，默认档（F5 `gate-app (build-fast)` → `build-gate-app-fast`）**
+  **`build-fast`：编译优先，默认档**
   ```bash
   cargo build --profile build-fast -p gate-app
   ```
   `lto=false` + `codegen-units=16` + incremental；产物 `target/build-fast/gate-app.exe`。改 `gate-app` 约 5 秒，改 `gate-render` 约 6 秒。正确性验证、性能优化、FPS / 帧时间测量、基准与性能回归都用这个。
 
-  **`balance`：编译 / 运行平衡（F5 `gate-app (balance)` → `build-gate-app-balance`）**
+  **`balance`：编译 / 运行平衡**
   ```bash
   cargo build --profile balance -p gate-app
   ```
   Thin LTO + `codegen-units=4`；产物 `target/balance/gate-app.exe`。当前保留备用，不用于日常或性能测试。
 
-  **`run-fast`：运行优先（F5 `gate-app (run-fast)` → `build-gate-app-run-fast`）**
+  **`run-fast`：运行优先**
   ```bash
   cargo build --profile run-fast -p gate-app
   ```
@@ -40,7 +40,7 @@
 - PGO 尚未接入；后续如需尝试，作为一次性发布流程处理，不纳入日常构建。
 - 三套产物目录互不复用：`target/build-fast`、`target/balance`、`target/run-fast`；不要混用二进制。
 - 迭代时不要直接 `cargo run --release`；用 `cargo run --profile build-fast -p gate-app`，或构建后运行 `target/build-fast/gate-app.exe`。
-- 发布打包：`bash package.sh` 默认使用 `run-fast`（Fat LTO）；其他 profile 用 `GATE_PROFILE=balance bash package.sh`。
+- 发布打包：`bash tools/package.sh` 默认使用 `run-fast`（Fat LTO）；其他 profile 用 `GATE_PROFILE=balance bash tools/package.sh`。
 - 快速验证：`cargo check --profile build-fast -p gate-app`；格式：`cargo fmt --all -- --check`。
 
 ## 验证
@@ -91,7 +91,7 @@
 - `init_dlss_sdk` 每条路径（含失败/跳过）都要插入 `DlssGpu`：`sync_dlss_ctx` / `dispatch_dlss_eval` 以必需参数访问它，缺资源会在渲染首帧 panic，清理展开中 wgpu-hal 卸交换链二次 panic ⇒ 双重 panic = 进程 fail-fast（`0xc0000409`）。
 - NGX ProjectId 由驱动验证：GUID 形状 + 连续相同数字 < 5（`Init_with_ProjectID` 对占位符式 ID 返回 InvalidParameter）。改 `ngx_project_id()` 常量时保持 v4 形状与杂散尾部。
 - eval 约定（对齐 NVIDIA 官方样例与 bevy 0.20 集成）：`InJitterOffset` 传 **−j**（j = 射线采样子像素偏移）；mvec 以 forward（cur−pre）、输出像素、Y 向下存储 ⇒ `motion_vector_scale` 取负并乘内部/输出比（NGX 期望 backward、内部渲染像素）；depth 用线性视深（`clip.w`）、不设 `InvertedDepth`；上下文创建带 `AutoExposure | LowResolutionMotionVectors`（Automatic 曝光依赖 flag 声明，mvec 纹理在内部渲染分辨率）。
-- 依赖链：`tools/fetch-dlss-deps.ps1` 幂等拉取（libclang 优先复用系统 LLVM）；`.cargo/config.toml` 的 `DLSS_SDK`/`VULKAN_SDK`/`LIBCLANG_PATH` 与 exe 同目录 `nvngx_dlss.dll` 是构建/运行前提。gnu 构建不编译 dlss 模块，`responsive.rs` 的 cfg 门控使档位选择在无 dlss 构建下无效并打降级日志。
+- 依赖链：`tools/fetch-dlss-deps.sh` 幂等拉取（libclang 优先复用系统 LLVM）；`.cargo/config.toml` 的 `DLSS_SDK`/`VULKAN_SDK`/`LIBCLANG_PATH` 与 exe 同目录 `nvngx_dlss.dll` 是构建/运行前提。gnu 构建不编译 dlss 模块，`responsive.rs` 的 cfg 门控使档位选择在无 dlss 构建下无效并打降级日志。
 - 菜单档位 `video/dlss`（视频段首行，不套子目录）由 `apply_dlss_availability` 按探测结果置灰（`SwitchGroup.disabled`：dim 文本 + `UiDisabled` 拦截点击）；探测不可用时选中值强制回 Off。DLSS 激活时「像素大小」「抗锯齿」联动置灰（`set_video_exclusivity` + `DebugMenu::request_rebuild` 重刷当前页），切回关恢复；渲染端同规则（`responsive.rs` 按 DLSS 档位取内部分辨率、blit 在 DLSS 激活时关 FXAA），UI 只呈现既有行为。`load_menu` 内 `migrate_dlss_menu_path` 承担历史键迁移（`render/dlss/mode` → `video/dlss/mode` → `video/dlss`，选项 label 前缀同步改写）。
 
 ## 运行期数据 / 资源

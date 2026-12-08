@@ -19,12 +19,12 @@ height 用 png（保留高度精度，且不进显存，体积代价可接受）
 
 用法::
 
-    python fetch_pbr_textures.py                       # 默认 16 个材质 @1k
-    python fetch_pbr_textures.py --res 2k              # 换分辨率
-    python fetch_pbr_textures.py stone_wall_04 dirt    # 只拉指定材质（Poly Haven 材质 id）
-    python fetch_pbr_textures.py --force               # 忽略本地已有文件，全部重下
-    python fetch_pbr_textures.py --out D:/tmp/pbr      # 换输出目录
-    python fetch_pbr_textures.py --refresh-meta        # 只刷新 manifest.toml，扫描 <out> 下全部材质
+    python tools/fetch_pbr_textures.py                       # 默认 16 个材质 @1k
+    python tools/fetch_pbr_textures.py --res 2k              # 换分辨率
+    python tools/fetch_pbr_textures.py stone_wall_04 dirt    # 只拉指定材质（Poly Haven 材质 id）
+    python tools/fetch_pbr_textures.py --force               # 忽略本地已有文件，全部重下
+    python tools/fetch_pbr_textures.py --out D:/tmp/pbr      # 换输出目录
+    python tools/fetch_pbr_textures.py --refresh-meta        # 只刷新 manifest.toml，扫描 <out> 下全部材质
 """
 import argparse
 import hashlib
@@ -86,13 +86,13 @@ DEFAULT_MATERIALS = tuple(m for m, _ in MATERIALS)
 
 def default_out() -> pathlib.Path:
   """默认输出到仓库的 assets/textures/pbr（脚本放在仓库根目录）。"""
-  return pathlib.Path(__file__).resolve().parent / "assets" / "textures" / "pbr"
+  return pathlib.Path(__file__).resolve().parent.parent / "assets" / "textures" / "pbr"
 
 
 def shown(path: pathlib.Path) -> str:
   """尽量打相对仓库根的短路径；不在仓库内时退回绝对路径。"""
   try:
-    return str(path.relative_to(pathlib.Path(__file__).resolve().parent))
+    return str(path.relative_to(pathlib.Path(__file__).resolve().parent.parent))
   except ValueError:
     return str(path)
 

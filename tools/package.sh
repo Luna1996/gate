@@ -3,12 +3,12 @@
 #
 # 产物：dist/gate-<版本>-win64/（gate-app.exe + assets/ + nvngx_dlss.dll；logs/、data/ 首次启动自建）
 # 目录可放任意位置，exe 按自身目录找 assets（见 paths.rs）。不压缩，需 zip/7z 自行处理。
-# 用法：bash package.sh（Git Bash / MSYS2 / WSL / Linux）
-# 其他 profile：GATE_PROFILE=balance bash package.sh
-# 不带 DLSS：GATE_DLSS=0 bash package.sh
+# 用法：bash tools/package.sh（Git Bash / MSYS2 / WSL / Linux）
+# 其他 profile：GATE_PROFILE=balance bash tools/package.sh
+# 不带 DLSS：GATE_DLSS=0 bash tools/package.sh
 
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 name="gate-${version}-win64"
@@ -19,10 +19,9 @@ dlss="${GATE_DLSS:-1}"
 
 if [ "$dlss" = "1" ]; then
   # NGX 链接库只有 MSVC 格式 → DLSS 构建走 msvc target（默认构建仍用本机 gnu）。
-  # 依赖自检/下载/工具集发现都收敛在 tools/build-dlss.ps1。
-  echo "== tools/build-dlss.ps1 -Profile ${profile} =="
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-dlss.ps1 -Profile "$profile"
-  if [ $? -ne 0 ]; then exit 1; fi
+  # 依赖自检/下载/工具集发现都收敛在 tools/build-dlss.sh。
+  echo "== tools/build-dlss.sh ${profile} =="
+  sh tools/build-dlss.sh "$profile"
   bin="target/x86_64-pc-windows-msvc/${profile}/gate-app.exe"
 else
   echo "== cargo build --profile ${profile} -p gate-app =="
