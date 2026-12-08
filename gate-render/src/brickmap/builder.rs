@@ -634,13 +634,13 @@ impl BrickMapBuilder {
   }
 
   fn grow_region(&mut self, block_cap: usize) {
-    const REGION_CHUNKS_CAP: usize = 32768;
+    const REGION_CHUNKS_HEADROOM: usize = 256;
     const PER_CHUNK_WORDS_CAP: usize = 65536;
     const REGION_WORDS_CAP: usize = 512 * 1024 * 1024;
     let base = Self::tree_base(self.dims);
     let used = self.buffers.b_struct.len().saturating_sub(base);
     let per_chunk = (used / self.chunks.len().max(1)).max(block_cap);
-    let region_chunks = self.region_chunks.min(REGION_CHUNKS_CAP);
+    let region_chunks = self.region_chunks.min(REGION_CHUNKS_HEADROOM);
     let per_chunk = per_chunk.min(PER_CHUNK_WORDS_CAP);
     let target = (base + region_chunks.saturating_mul(per_chunk)).min(REGION_WORDS_CAP);
     if self.reserve > 0 && target > self.buffers.b_struct.len() {
@@ -660,7 +660,7 @@ impl BrickMapBuilder {
     let want = grown.min(target);
     let extra = want.saturating_sub(self.buffers.b_struct.len());
     if extra > 0 {
-      self.buffers.b_struct.reserve(extra);
+      self.buffers.b_struct.reserve_exact(extra);
     }
     bevy::log::debug!(
       "树区容量拨到 {} 字（旧高水位 {used} 字 / {} 块，每块估 {per_chunk} 字）",

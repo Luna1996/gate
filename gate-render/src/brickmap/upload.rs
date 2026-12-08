@@ -206,6 +206,7 @@ impl VoxelDumpRequest {
 #[derive(Resource, Default)]
 pub struct BuilderMirror {
   pub builder: Option<VolumesBuilder>,
+  pub builder_budget: usize,
   pub pending_full: bool,
   pub pending_data_chunks: Vec<(usize, gate_voxel::ChunkCoord, gate_voxel::TreeDirty)>,
   pub pending_data_aabbs: Vec<(usize, gate_voxel::ChunkCoord, IVec3, IVec3)>,
@@ -637,17 +638,28 @@ fn extract(
   });
   let builder_dirty = mirror.builder.as_ref().is_some_and(VolumesBuilder::has_dirty);
 
-  if !dirty_any && !window_moved && !builder_dirty && !transforms_moved && !mirror.pose_rev_dirty {
+  let budget = scene.residency_budget_bytes;
+  let budget_changed = mirror.builder.is_some() && mirror.builder_budget != budget;
+  if !dirty_any
+    && !window_moved
+    && !builder_dirty
+    && !transforms_moved
+    && !mirror.pose_rev_dirty
+    && !budget_changed
+  {
     sd.mark(0);
     sd.frame_end("EXTRACT");
     return;
   }
   sd.mark(0);
-  let builder = mirror
-    .builder
-    .get_or_insert_with(|| VolumesBuilder::new_unbuilt(volumes_ref, scene.residency_budget_bytes));
-  if need_full {
-    *builder = VolumesBuilder::build_full(volumes_ref, scene.residency_budget_bytes);
+  if budget_changed {
+    mirror.builder = None;
+  }
+  mirror.builder_budget = budget;
+  let builder =
+    mirror.builder.get_or_insert_with(|| VolumesBuilder::new_unbuilt(volumes_ref, budget));
+  if need_full || budget_changed {
+    *builder = VolumesBuilder::build_full(volumes_ref, budget);
     pending_data.clear();
   } else {
     let quiet = !scene.edit_in_flight
@@ -770,11 +782,13 @@ fn ensure_with_copy(
 }
 
 fn write(device: &RenderDevice, queue: &RenderQueue, cur: &mut Buffer, label: &str, bytes: &[u8]) {
-  ensure_with_copy(device, queue, cur, label, bytes, false, None);
-  if !bytes.is_empty() {
-    let fits = (cur.size() as usize).min(bytes.len());
-    queue.write_buffer(cur, 0, &bytes[..fits]);
+  if (cur.size() as usize) >= bytes.len() {
+    if !bytes.is_empty() {
+      queue.write_buffer(cur, 0, bytes);
+    }
+    return;
   }
+  ensure_with_copy(device, queue, cur, label, bytes, false, None);
 }
 
 fn write_blob(queue: &RenderQueue, buf: &Buffer, off: u64, payload: &[u8]) -> bool {
@@ -900,6 +914,7 @@ pub(crate) fn prepare(p: PrepareParams) {
   } = p;
   upload_material_assets(&queue, pbr_set.as_deref(), mc_set.as_deref(), &mut gpu);
   let Some(snap) = snapshot else { return };
+  commands.remove_resource::<UploadSnapshot>();
   let t0 = std::time::Instant::now();
 
   static PROBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
