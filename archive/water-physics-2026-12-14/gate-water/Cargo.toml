@@ -1,0 +1,9 @@
+[package]
+name = "gate-water"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gate-voxel = { workspace = true }
+glam = { workspace = true }

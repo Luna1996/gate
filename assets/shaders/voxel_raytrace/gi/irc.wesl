@@ -1,4 +1,4 @@
-import package::bindings::{gi_stats, gi_u, irc, irc_key, light_u, lt_event, view_u};
+import package::bindings::{gi_stats, gi_u, irc, irc_dirty, irc_dirty_mark, irc_key, light_u, lt_event, view_u};
 import package::brickmap::{Grid};
 import package::gi::common::{gi_div, gi_mix};
 import package::gi::consts::{GI_LUMA, GI_STAT_IRC_DROP, GI_STAT_IRC_EVICT, GI_STAT_IRC_LIVE, GI_STAT_IRC_LOCKED, GI_STAT_IRC_ORPHAN, IRC_ACC_SCALE, IRC_BUCKET, IRC_CHAIN, IRC_EVENT_N, IRC_EVICT_GUARD, IRC_EVICT_PRESSURE, IRC_FALLBACK_LEVELS, IRC_HET_ALPHA, IRC_HET_K, IRC_HET_MIN, IRC_HET_SE_MAX, IRC_MAX_LEVEL, IRC_N_HALF, IRC_PARENT_CONF, IRC_RV_K, IRC_RV_MAX, IRC_RV_MIN, IRC_RV_PRIOR, IRC_SIG_HI, IRC_SIG_LO, IRC_V_MAX, IRC_VAR_ALPHA, IRC_W_MIN, IRC_WORDS, IRC_Z2, LT_EVENT_CAP, SUN_SLOTS, SUN_SPP};
@@ -478,6 +478,13 @@ fn irc_accumulate(a: IrcAddr, n_in: vec3<f32>, e: vec3<f32>, has_e: bool, rnd: v
         atomicAdd(&irc[b + IRC_W_ACC + 1u], q.y);
         atomicAdd(&irc[b + IRC_W_ACC + 2u], q.z);
         atomicAdd(&irc[b + IRC_W_ACC_W], wq);
+        let fmark = gi_u.seq.x + 1u;
+        if (atomicExchange(&irc_dirty_mark[s], fmark) != fmark) {
+          let di = atomicAdd(&irc_dirty[0], 1u);
+          if (di < arrayLength(&irc_dirty) - 1u) {
+            irc_dirty[1u + di] = s;
+          }
+        }
       }
     }
   }
@@ -687,4 +694,46 @@ fn irc_resolve_slot(s: u32) {
               | (meta_w & (IRC_META_SUN_MASK << IRC_META_SUN_SHIFT))
               | u32(clamp(out_c, 0.0, 1.0) * 255.0 + 0.5)
               | (streak << 20u));
+}
+
+fn irc_sweep_slot(s: u32) {
+  let kb = s * 2u;
+  let b = s * IRC_WORDS;
+  let k1 = atomicLoad(&irc_key[kb + 1u]);
+  if (k1 == 0u) { return; }
+  let frame = gi_u.seq.x;
+  if (atomicLoad(&irc[b + IRC_W_SAMPLED]) == frame) { return; }
+  if (atomicLoad(&irc[b + IRC_W_ACC_W]) != 0u) { return; }
+  if (k1 == IRC_LOCK) { atomicAdd(&gi_stats[GI_STAT_IRC_LOCKED], 1u); }
+  let stamp = atomicLoad(&irc[b + IRC_W_STAMP]);
+  let age = frame - stamp;
+  var evict = k1 == IRC_LOCK || age > gi_u.seq.y;
+  if (!evict && age > IRC_EVICT_PRESSURE) {
+    let base = s - (s % IRC_BUCKET);
+    var free = 0u;
+    for (var j = 0u; j < IRC_BUCKET && free < 2u; j = j + 1u) {
+      if (atomicLoad(&irc_key[(base + j) * 2u + 1u]) == 0u) { free = free + 1u; }
+    }
+    evict = free < 2u;
+  }
+  if (evict) {
+    for (var i = 0u; i < IRC_WORDS; i = i + 1u) { atomicStore(&irc[b + i], 0u); }
+    atomicStore(&irc_key[kb], 0u);
+    atomicStore(&irc_key[kb + 1u], 0u);
+    atomicAdd(&gi_stats[GI_STAT_IRC_EVICT], 1u);
+    return;
+  }
+  atomicAdd(&gi_stats[GI_STAT_IRC_LIVE], 1u);
+  let stat0 = irc_stat_unpack(atomicLoad(&irc[b + IRC_W_RV]));
+  var het0 = stat0.het;
+  let hq0 = atomicExchange(&irc[b + IRC_W_HET], 0u);
+  let hn0 = hq0 >> 28u;
+  if (hn0 >= IRC_HET_MIN) {
+    let md0 = f32(hq0 & 0x3FFFu) / (1023.0 * f32(hn0));
+    let ms0 = f32((hq0 >> 14u) & 0x3FFFu) / (4092.0 * f32(hn0));
+    het0 = mix(het0, max(md0 - IRC_HET_K * ms0, 0.0), 1.0 - pow(1.0 - IRC_HET_ALPHA, 16.0));
+  } else {
+    het0 = het0 * pow(1.0 - IRC_HET_ALPHA, 16.0);
+  }
+  atomicStore(&irc[b + IRC_W_RV], irc_stat_pack(IrcStat(stat0.rv_now, stat0.rv_mean, het0)));
 }

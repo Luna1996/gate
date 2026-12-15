@@ -27,7 +27,7 @@ pub use volume::{
 
 pub use palette::{
   PALETTE_BITS, PALETTE_ENTRY_COUNT, PALETTE_INDEX_MAX, Palette, PaletteEntry, PaletteFlags,
-  PaletteId, PbrOverrides, inverted_pct_to_override, override_byte, override_value,
+  PaletteId, PbrOverrides, WaterMaterials, inverted_pct_to_override, override_byte, override_value,
   slider_to_override,
 };
 

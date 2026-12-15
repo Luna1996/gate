@@ -24,6 +24,14 @@ NVIDIA DLSS 超分辨率：内部按比例缩小渲染，由 GPU 张量核重建
 "menu.video.dlss.balanced" = "平衡"
 "menu.video.dlss.performance" = "性能"
 "menu.video.dlss.ultra" = "超级"
+"menu.video.rr" = "光线重建"
+"menu.video.rr.tip" = """
+DLSS 光线重建（Ray Reconstruction）：用神经网络代替手写降噪器，重建反射、GI 与阴影。
+
+- 需要 DLSS 开启且 GPU 支持光线重建
+- 与**光线追踪**后端配合使用（`--rt`）
+- 关闭时走 DLSS 超分
+"""
 "menu.video.fps" = "显示帧率"
 "menu.render" = "渲染"
 "menu.render.tone" = "影调"
@@ -359,6 +367,12 @@ GI 采样网格边长 = 渲染分辨率 ÷ 档位：**只决定每帧往世界�
 **开** ⇒ 流式那一整套不跑：不跟窗、不派发、不挂载、不卸载。
 
 已加载的那一圈**冻结在原地** ⇒ 相机可以直接飞出去看"世界到此为止"的加载边界；关掉即从当前相机位置重新开始加载。
+"""
+"menu.game.world.water" = "水模拟"
+"menu.game.world.water.tip" = """
+**逐帧**推进有限水：每帧最多 3 tick（1 tick = 1/60 s），与帧率无关。
+
+关闭后水体素**原地冻结**，不再生成、移动或蒸发。
 """
 "menu.game.world.load_radius" = "加载半径"
 "menu.game.world.load_radius.tip" = """

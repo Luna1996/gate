@@ -6,8 +6,8 @@ use gate_render::{
   WaterSettings, create_dda_image,
 };
 use gate_voxel::{
-  Displace, PaletteEntry, PaletteFlags, PaletteId, VolumeGrid, Volumes, draw_text, fill_box,
-  fill_box_displaced, fill_bricks, fill_sphere,
+  Displace, PaletteEntry, PaletteFlags, PaletteId, VolumeGrid, Volumes, WaterMaterials, draw_text,
+  fill_box, fill_box_displaced, fill_bricks, fill_sphere,
 };
 
 use crate::{
@@ -61,8 +61,8 @@ pub(crate) fn setup(
   let pbr_ids = pbr_asset_ids(pbr.as_deref());
   let mut start_eye = config.camera.as_ref().map_or(cam_eye, |p| p.to_orbit().eye());
   let mut water_seed = Vec::new();
-  let mut water_bounds = None;
   let mut water_pal = None;
+  let mut water_test = false;
   let mut scene_water = WaterSettings::default();
   if STARTUP_DEMO_SCENE {
     paint_demo_palette(&mut grid);
@@ -107,17 +107,22 @@ pub(crate) fn setup(
       scene_water = mc_water_settings();
       water_pal = stream_water_palette(&stream);
     } else if name == WATER_TEST {
-      water_pal = Some(crate::water::WATER_ID);
+      water_pal = Some(crate::water::SOURCE_ID);
+      water_test = true;
     }
-    water_bounds = Some((info.aabb_min, info.aabb_max));
   }
   commands.insert_resource(scene_water);
-  commands.insert_resource(crate::water::WaterSim::new(
-    &water_seed,
-    &grid,
-    water_bounds,
-    water_pal,
-  ));
+  let mut water = crate::water::WaterSim::default();
+  if water_test {
+    water.configure_ids(WaterMaterials {
+      finite: crate::water::WATER_ID,
+      source: crate::water::SOURCE_ID,
+    });
+  } else if let Some(source) = water_pal {
+    water.configure(&mut grid, Some(source));
+  }
+  water.reset(&grid);
+  commands.insert_resource(water);
   grid.compact_all();
   bevy::log::info!("STEP 3 compact_all {:?}", t0.elapsed());
   let vpm = grid.voxel_per_meter();
@@ -312,7 +317,19 @@ pub(crate) fn reload_world(
   } else {
     None
   };
-  water.reset(&water_seed, &grid, Some((info.aabb_min, info.aabb_max)), water_pal);
+  if name == WATER_TEST {
+    water.configure_ids(WaterMaterials {
+      finite: crate::water::WATER_ID,
+      source: crate::water::SOURCE_ID,
+    });
+    water.reset(&grid);
+  } else if let Some(source) = water_pal {
+    water.configure(&mut grid, Some(source));
+    water.reset(&grid);
+  } else {
+    water.configure(&mut grid, None);
+    water.reset(&grid);
+  }
   *water_settings =
     if name == mc::GREEN_FIELD { mc_water_settings() } else { WaterSettings::default() };
   grid.compact_all();
@@ -338,6 +355,7 @@ fn build_cube_in_void(grid: &mut VolumeGrid) -> vox_scene::VoxSceneInfo {
   let min_b = IVec3::new(0, 0, OFFSET);
   let voxels_written =
     fill_box(grid, min_a, IVec3::splat(EDGE), 1) + fill_box(grid, min_b, IVec3::splat(EDGE), 1);
+
   vox_scene::VoxSceneInfo {
     aabb_min: min_a,
     aabb_max: IVec3::new(EDGE, EDGE + OFFSET, EDGE + OFFSET),
@@ -369,7 +387,7 @@ fn mc_water_settings() -> WaterSettings {
 }
 
 fn water_test_camera() -> (Vec3, Vec3) {
-  (Vec3::new(176.0, 112.0, 176.0), Vec3::new(64.0, 18.0, 64.0))
+  (Vec3::new(96.0, 52.0, 58.0), Vec3::new(40.0, 5.0, 16.0))
 }
 
 fn lake_test_camera() -> (Vec3, Vec3) {
@@ -431,6 +449,7 @@ fn build_lake_test(grid: &mut VolumeGrid) -> vox_scene::VoxSceneInfo {
       grid.set_voxel_ivec3(IVec3::new(392, y, z), PaletteId::AIR);
     }
   }
+
   vox_scene::VoxSceneInfo {
     aabb_min: IVec3::ZERO,
     aabb_max: IVec3::new(512, 72, 512),
@@ -440,7 +459,10 @@ fn build_lake_test(grid: &mut VolumeGrid) -> vox_scene::VoxSceneInfo {
   }
 }
 
-fn build_water_test(grid: &mut VolumeGrid, water_seed: &mut Vec<IVec3>) -> vox_scene::VoxSceneInfo {
+fn build_water_test(
+  grid: &mut VolumeGrid,
+  _water_seed: &mut Vec<IVec3>,
+) -> vox_scene::VoxSceneInfo {
   const FLOOR: PaletteId = PaletteId(1);
   const WALL: PaletteId = PaletteId(2);
   let pal = grid.palette_mut();
@@ -469,35 +491,62 @@ fn build_water_test(grid: &mut VolumeGrid, water_seed: &mut Vec<IVec3>) -> vox_s
     },
   );
 
-  let mut written = fill_box(grid, IVec3::ZERO, IVec3::new(128, 4, 128), FLOOR);
-  written += fill_box(grid, IVec3::new(32, 4, 32), IVec3::new(4, 40, 64), WALL);
-  written += fill_box(grid, IVec3::new(92, 4, 32), IVec3::new(4, 40, 64), WALL);
-  written += fill_box(grid, IVec3::new(32, 4, 32), IVec3::new(24, 40, 4), WALL);
-  written += fill_box(grid, IVec3::new(72, 4, 32), IVec3::new(24, 40, 4), WALL);
-  written += fill_box(grid, IVec3::new(56, 4, 32), IVec3::new(16, 16, 4), WALL);
-  written += fill_box(grid, IVec3::new(56, 28, 32), IVec3::new(16, 16, 4), WALL);
-  written += fill_box(grid, IVec3::new(32, 4, 92), IVec3::new(24, 40, 4), WALL);
-  written += fill_box(grid, IVec3::new(72, 4, 92), IVec3::new(24, 40, 4), WALL);
-  written += fill_box(grid, IVec3::new(56, 4, 92), IVec3::new(16, 16, 4), WALL);
-  written += fill_box(grid, IVec3::new(56, 28, 92), IVec3::new(16, 16, 4), WALL);
-  written += fill_box(grid, IVec3::new(36, 4, 36), IVec3::new(56, 15, 56), crate::water::WATER_ID);
-  for x in 36..92 {
-    for y in 4..19 {
-      for z in 36..92 {
-        water_seed.push(IVec3::new(x, y, z));
+  let mut written = fill_box(grid, IVec3::ZERO, IVec3::new(64, 2, 64), FLOOR);
+
+  written += fill_box(grid, IVec3::new(4, 2, 4), IVec3::new(24, 2, 24), FLOOR);
+  written += fill_box(grid, IVec3::new(4, 4, 4), IVec3::new(2, 20, 24), WALL);
+  written += fill_box(grid, IVec3::new(26, 4, 4), IVec3::new(2, 20, 24), WALL);
+  written += fill_box(grid, IVec3::new(4, 4, 4), IVec3::new(24, 20, 2), WALL);
+  written += fill_box(grid, IVec3::new(4, 4, 26), IVec3::new(24, 20, 2), WALL);
+  written += fill_box(grid, IVec3::new(6, 4, 6), IVec3::new(20, 13, 20), crate::water::WATER_ID);
+
+  for y in 10..11 {
+    for z in 16..17 {
+      for x in 26..28 {
+        grid.set_voxel_ivec3(IVec3::new(x, y, z), PaletteId::AIR);
       }
     }
   }
-  for x in 62..66 {
-    for z in 62..66 {
-      let source = IVec3::new(x, 56, z);
-      grid.set_voxel_ivec3(source, crate::water::SOURCE_ID);
-      water_seed.push(source);
+  written += fill_box(grid, IVec3::new(26, 10, 16), IVec3::new(1, 1, 1), crate::water::SOURCE_ID);
+  written += fill_box(grid, IVec3::new(27, 10, 13), IVec3::new(17, 10, 3), WALL);
+  written += fill_box(grid, IVec3::new(27, 10, 17), IVec3::new(17, 10, 3), WALL);
+
+  written += fill_box(grid, IVec3::new(27, 2, 12), IVec3::new(17, 8, 10), WALL);
+  written += fill_box(grid, IVec3::new(28, 2, 12), IVec3::new(16, 18, 1), WALL);
+  written += fill_box(grid, IVec3::new(28, 2, 20), IVec3::new(16, 18, 1), WALL);
+
+  written += fill_box(grid, IVec3::new(44, 0, 10), IVec3::new(12, 2, 14), FLOOR);
+  written += fill_box(grid, IVec3::new(56, 2, 10), IVec3::new(2, 20, 14), WALL);
+  written += fill_box(grid, IVec3::new(44, 2, 10), IVec3::new(12, 20, 2), WALL);
+  written += fill_box(grid, IVec3::new(44, 2, 22), IVec3::new(12, 20, 2), WALL);
+  written += fill_box(grid, IVec3::new(42, 2, 10), IVec3::new(2, 20, 4), WALL);
+  written += fill_box(grid, IVec3::new(42, 2, 20), IVec3::new(2, 20, 4), WALL);
+  written += fill_box(grid, IVec3::new(32, 8, 13), IVec3::new(12, 2, 7), PaletteId::AIR);
+  written += fill_box(grid, IVec3::new(36, 6, 13), IVec3::new(8, 2, 7), PaletteId::AIR);
+  written += fill_box(grid, IVec3::new(40, 4, 13), IVec3::new(4, 2, 7), PaletteId::AIR);
+
+  written += fill_box(grid, IVec3::new(4, 2, 32), IVec3::new(18, 2, 18), FLOOR);
+  written += fill_box(grid, IVec3::new(4, 4, 32), IVec3::new(2, 16, 18), WALL);
+  written += fill_box(grid, IVec3::new(20, 4, 32), IVec3::new(2, 16, 18), WALL);
+  written += fill_box(grid, IVec3::new(4, 4, 32), IVec3::new(18, 16, 2), WALL);
+  written += fill_box(grid, IVec3::new(4, 4, 48), IVec3::new(18, 16, 2), WALL);
+  written += fill_box(grid, IVec3::new(6, 4, 34), IVec3::new(14, 11, 14), crate::water::WATER_ID);
+
+  for y in 10..14 {
+    for z in 44..46 {
+      for x in 20..22 {
+        grid.set_voxel_ivec3(IVec3::new(x, y, z), PaletteId::AIR);
+      }
     }
   }
+
+  written += fill_box(grid, IVec3::new(22, 0, 44), IVec3::new(4, 2, 4), FLOOR);
+  written += fill_box(grid, IVec3::new(26, 2, 44), IVec3::new(2, 18, 4), WALL);
+  written += fill_box(grid, IVec3::new(22, 2, 42), IVec3::new(4, 18, 2), WALL);
+  written += fill_box(grid, IVec3::new(22, 2, 48), IVec3::new(4, 18, 2), WALL);
   vox_scene::VoxSceneInfo {
     aabb_min: IVec3::ZERO,
-    aabb_max: IVec3::new(128, 64, 128),
+    aabb_max: IVec3::new(128, 48, 128),
     instances_used: 1,
     voxels_written: written,
     voxels_dropped: 0,
@@ -585,6 +634,7 @@ fn build_glass_test(grid: &mut VolumeGrid) -> vox_scene::VoxSceneInfo {
   );
 
   let aabb_min = IVec3::new(-h - GLASS_WALL, -GLASS_WALL, -h - GLASS_WALL);
+
   vox_scene::VoxSceneInfo {
     aabb_min,
     aabb_max: aabb_min
@@ -652,6 +702,7 @@ fn build_glass_slab(grid: &mut VolumeGrid) -> vox_scene::VoxSceneInfo {
   );
 
   let aabb_min = IVec3::new(-half, -SLAB_DEPTH, -half);
+
   vox_scene::VoxSceneInfo {
     aabb_min,
     aabb_max: aabb_min + IVec3::new(2 * half, SLAB_DEPTH + SLAB_GLASS, 2 * half),
@@ -682,6 +733,7 @@ fn build_infinite_cubes(
   let (lo, hi) = infinite_cubes::initial_box(center);
   let voxels_written =
     infinite_cubes::build_region(grid, lo, hi, n_pbr, gate_voxel::Detail::FULL) as usize;
+
   vox_scene::VoxSceneInfo {
     aabb_min: lo,
     aabb_max: hi,

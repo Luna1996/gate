@@ -208,7 +208,8 @@ fn main() {
 #[cfg(feature = "profile")]
 fn profile_render_creation() -> bevy::render::settings::RenderCreation {
   bevy::render::settings::WgpuSettings {
-    features: gate_render::profiler::timestamp_wgpu_features(),
+    features: gate_render::profiler::timestamp_wgpu_features()
+      | bevy::render::settings::WgpuFeatures::EXPERIMENTAL_RAY_QUERY,
     ..default()
   }
   .into()
@@ -216,7 +217,11 @@ fn profile_render_creation() -> bevy::render::settings::RenderCreation {
 
 #[cfg(not(feature = "profile"))]
 fn profile_render_creation() -> bevy::render::settings::RenderCreation {
-  bevy::render::settings::RenderCreation::default()
+  bevy::render::settings::WgpuSettings {
+    features: bevy::render::settings::WgpuFeatures::EXPERIMENTAL_RAY_QUERY,
+    ..default()
+  }
+  .into()
 }
 
 #[cfg(feature = "profile")]

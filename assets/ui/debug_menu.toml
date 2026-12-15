@@ -35,6 +35,13 @@ selected = 0
 tooltip = "menu.video.dlss.tip"
 
 [[items.children]]
+kind = "toggle"
+id = "rr"
+label = "menu.video.rr"
+checked = false
+tooltip = "menu.video.rr.tip"
+
+[[items.children]]
 kind = "switch_group"
 id = "scale"
 label = "menu.video.scale"
@@ -849,6 +856,13 @@ id = "stream_pause"
 label = "menu.game.world.stream_pause"
 checked = false
 tooltip = "menu.game.world.stream_pause.tip"
+
+[[items.children.children]]
+kind = "toggle"
+id = "water"
+label = "menu.game.world.water"
+checked = true
+tooltip = "menu.game.world.water.tip"
 
 [[items.children.children]]
 kind = "slider"

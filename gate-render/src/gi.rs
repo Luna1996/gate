@@ -47,7 +47,7 @@ impl GiSettings {
 
   pub const GI_SIZE_REF_PX: u64 = 320 * 180;
 
-  pub const IRC_SLOTS_MIN: u32 = 1 << 20;
+  pub const IRC_SLOTS_MIN: u32 = 1 << 21;
 
   pub const IRC_SLOTS_MAX: u32 = 1 << 21;
 
@@ -130,6 +130,8 @@ pub fn gi_bg5_layout() -> BindGroupLayoutDescriptor {
       buf(9),
       buf(10),
       buf(11),
+      buf(12),
+      buf(13),
     ],
   )
 }
@@ -167,9 +169,15 @@ pub struct GiGpu {
 
   pub merge_pipeline: Option<crate::brickmap::dda::ComputePipe>,
 
+  pub sweep_pipeline: Option<crate::brickmap::dda::ComputePipe>,
+
   irc: Option<Buffer>,
 
   irc_key: Option<Buffer>,
+
+  irc_dirty: Option<Buffer>,
+
+  irc_dirty_mark: Option<Buffer>,
 
   lt_tile: Option<Buffer>,
 
@@ -213,6 +221,10 @@ impl GiGpu {
     self.lt_event.as_ref()
   }
 
+  pub fn dirty_buffer(&self) -> Option<&Buffer> {
+    self.irc_dirty.as_ref()
+  }
+
   pub fn slots(&self) -> u32 {
     self.slots.max(1)
   }
@@ -224,6 +236,8 @@ impl GiGpu {
   pub fn clear(&mut self) {
     self.irc = None;
     self.irc_key = None;
+    self.irc_dirty = None;
+    self.irc_dirty_mark = None;
     self.lt_tile = None;
     self.lt_tile_key = None;
     self.lt_node = None;
@@ -313,6 +327,7 @@ fn queue_gi_pipelines(
   let restir_temporal = pipe("gate_gi_restir_temporal", "gi_restir_temporal");
   let restir_spatial = pipe("gate_gi_restir_spatial", "gi_restir_spatial");
   let merge_drain = pipe("gate_gi_merge_drain", "gi_merge_drain");
+  let sweep = pipe("gate_gi_sweep", "gi_sweep");
 
   commands.insert_resource(GiGpu {
     uniform: bevy::render::render_resource::UniformBuffer::default(),
@@ -329,8 +344,11 @@ fn queue_gi_pipelines(
     restir_temporal_pipeline: Some(restir_temporal),
     restir_spatial_pipeline: Some(restir_spatial),
     merge_pipeline: Some(merge_drain),
+    sweep_pipeline: Some(sweep),
     irc: None,
     irc_key: None,
+    irc_dirty: None,
+    irc_dirty_mark: None,
     lt_tile: None,
     lt_tile_key: None,
     lt_node: None,
@@ -434,6 +452,10 @@ fn prepare_gi(p: PrepareGiParams) {
     if gpu.slots_tag & 0xFF_FFFF != slots_tag & 0xFF_FFFF || gpu.irc.is_none() {
       gpu.irc = Some(make("gate_gi_irc", slots as u64 * c.irc_words as u64 * 4));
       gpu.irc_key = Some(make("gate_gi_irc_key", slots as u64 * 2 * 4));
+      let dirty = make("gate_gi_irc_dirty", (1 + slots as u64) * 4);
+      queue.write_buffer(&dirty, 0, &0u32.to_ne_bytes());
+      gpu.irc_dirty = Some(dirty);
+      gpu.irc_dirty_mark = Some(make("gate_gi_irc_dirty_mark", slots as u64 * 4));
     }
     if gpu.lt_tile.is_none() {
       gpu.lt_tile = Some(make("gate_gi_lt_tile", LT_SLOTS * c.lt_tile_words as u64 * 4));
@@ -537,6 +559,8 @@ fn prepare_gi(p: PrepareGiParams) {
     Some(rprev),
     Some(rtmp),
     Some(rcur),
+    Some(dirty),
+    Some(dmark),
   ) = (
     gpu.irc.as_ref(),
     gpu.irc_key.as_ref(),
@@ -550,6 +574,8 @@ fn prepare_gi(p: PrepareGiParams) {
     gpu.res_prev.as_ref(),
     gpu.res_tmp.as_ref(),
     gpu.res_cur.as_ref(),
+    gpu.irc_dirty.as_ref(),
+    gpu.irc_dirty_mark.as_ref(),
   )
   else {
     return;
@@ -570,6 +596,8 @@ fn prepare_gi(p: PrepareGiParams) {
       BindGroupEntry { binding: 9, resource: rcur.as_entire_binding() },
       BindGroupEntry { binding: 10, resource: gm.as_entire_binding() },
       BindGroupEntry { binding: 11, resource: ev.as_entire_binding() },
+      BindGroupEntry { binding: 12, resource: dmark.as_entire_binding() },
+      BindGroupEntry { binding: 13, resource: dirty.as_entire_binding() },
     ],
   );
   gpu.bg5 = Some(bg5);

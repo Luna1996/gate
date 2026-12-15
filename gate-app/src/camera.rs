@@ -352,9 +352,14 @@ pub(crate) fn build_camera_config(
   fly: Res<FlyCamera>,
   windows: Query<&Window>,
   mut cfg: ResMut<DdaCameraConfig>,
+  mut focus: ResMut<gate_render::rt::RtFocus>,
 ) {
   let Ok(window) = windows.single() else { return };
   let aspect = window.physical_width().max(1) as f32 / window.physical_height().max(1) as f32;
+  focus.0 = match *mode {
+    CameraMode::Orbit => orbit.eye(),
+    CameraMode::Fly => fly.pos,
+  };
   *cfg = match *mode {
     CameraMode::Orbit => DdaCameraConfig::from_orbit(&orbit, FOV_Y, aspect, CAM_NEAR, CAM_FAR),
     CameraMode::Fly => DdaCameraConfig::from_eye_forward(

@@ -1,9 +1,12 @@
 import package::bindings::{gi_u, res_cur, res_prev, res_tmp};
+
 import package::gi::consts::{GI_LUMA, GI_PI, RES_WORDS};
 import package::gi::irc::{rgb9e5_pack, rgb9e5_unpack};
 import package::gi::light::{LtSample, lt_pick};
 
 const RES_W_Y: u32 = 0u;
+
+const RES_SPATIAL_TAPS: u32 = 0u;
 const RES_W_LE: u32 = 3u;
 const RES_W_NL: u32 = 4u;
 const RES_W_PA: u32 = 6u;
@@ -215,6 +218,14 @@ fn res_store_cur(idx: u32, r: Res) {  let b = idx * RES_WORDS;
   atomicStore(&res_cur[b + RES_W_FLAGS], flags);
   atomicStore(&res_cur[b + RES_W_FLAGS + 1u], 0u);
   atomicStore(&res_cur[b + RES_W_FLAGS + 2u], 0u);
+}
+
+fn res_store_next(idx: u32, r: Res) {
+  if (RES_SPATIAL_TAPS == 0u) {
+    res_store_cur(idx, r);
+  } else {
+    res_store_tmp(idx, r);
+  }
 }
 
 fn res_chat(y: vec3<f32>, le: vec3<f32>, nl: vec3<f32>, pa: f32,

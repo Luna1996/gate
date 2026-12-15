@@ -23,6 +23,8 @@ pub const FAR_SCALES: [i32; 3] = [4, 8, 16];
 
 pub const DEFAULT_REQUEST_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const FAR_GRAIN: i32 = 16;
+const MOUNT_PER_FRAME: usize = 32;
+const MOUNT_WORDS_PER_FRAME: usize = 1024 * 1024;
 
 const FAR_CONTENT_LAYERS_DEFAULT: [i32; 3] = [3, 1, 1];
 
@@ -582,7 +584,12 @@ pub fn stream_chunks(p: StreamChunksParams) {
       sd.mark(4);
 
       let far_ring = far_level.then(|| ladder[(vol - 1).min(ladder.len() - 1)]);
+      let words_start = words;
+      let mut vol_mounted = 0usize;
       while !st.ready.is_empty() && words_mounted < mount_count {
+        if vol_mounted >= MOUNT_PER_FRAME || words - words_start >= MOUNT_WORDS_PER_FRAME {
+          break;
+        }
         let w = st.ready.front().expect("刚看过 len").3;
         if words_mounted > 0 && words + w > mount_words {
           break;
@@ -600,6 +607,7 @@ pub fn stream_chunks(p: StreamChunksParams) {
         st.last_used.insert(cc, *use_seq);
         words += w;
         words_mounted += 1;
+        vol_mounted += 1;
         generated += 1;
       }
       sd.mark(5);

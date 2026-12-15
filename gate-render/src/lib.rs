@@ -11,7 +11,8 @@ pub mod paths;
 pub mod pbr_texture;
 pub mod pipe_cache;
 pub mod profiler;
-mod responsive;
+pub mod responsive;
+pub mod rt;
 pub mod shader;
 pub mod sky;
 pub mod volumetric;
@@ -62,6 +63,7 @@ impl Plugin for GateRenderPlugin {
       pbr_texture::PbrTexturesPlugin,
       cloud_texture::CloudTexturePlugin,
       cloud::CloudPlugin,
+      rt::RtPlugin,
     ));
     #[cfg(feature = "dlss")]
     app.add_plugins(dlss::DlssRenderPlugin);

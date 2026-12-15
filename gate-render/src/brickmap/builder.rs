@@ -1380,14 +1380,13 @@ impl VolumesBuilder {
         let dr = self.builders[i].take_dirty_ranges();
         let tb = tree_bases[i] as usize;
         let pb = palette_bases[i] as usize;
-        let cap_bytes = self.slot_tree[i].1 as usize * 4;
         let buffers = self.builders[i].buffers();
+        let words = buffers.b_struct.len();
         for (lo, hi) in dr.struct_ranges {
-          let hi = hi.min(cap_bytes);
-          if lo >= hi {
+          let (lw, hw) = ((lo / 4).min(words), (hi / 4).min(words));
+          if lw >= hw {
             continue;
           }
-          let (lw, hw) = (lo / 4, hi / 4);
           let bytes = words_to_bytes(&buffers.b_struct[lw..hw]);
           if tb >= seg {
             struct_blobs_p1.push(((tb - seg) * 4 + lo, bytes));
@@ -1396,12 +1395,14 @@ impl VolumesBuilder {
           }
         }
         if let Some((lo, hi)) = dr.palette_range {
-          let w0 = lo as usize * 2;
-          let w1 = hi as usize * 2 + 2;
-          palette_blobs.push((
-            pb * 4 + lo as usize * PALETTE_BYTES_PER_ENTRY,
-            words_to_bytes(&buffers.b_palette[w0..w1]),
-          ));
+          let w0 = (lo as usize * 2).min(buffers.b_palette.len());
+          let w1 = (hi as usize * 2 + 2).min(buffers.b_palette.len());
+          if w0 < w1 {
+            palette_blobs.push((
+              pb * 4 + lo as usize * PALETTE_BYTES_PER_ENTRY,
+              words_to_bytes(&buffers.b_palette[w0..w1]),
+            ));
+          }
         }
         if self.prev_palette_bases.get(i) != Some(&(pb as u32)) && !buffers.b_palette.is_empty() {
           palette_blobs.push((pb * 4, words_to_bytes(&buffers.b_palette)));

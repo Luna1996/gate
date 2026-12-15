@@ -33,6 +33,7 @@ pub const WORLD_LOD_PATH: &str = "game/world/lod";
 const WORLD_FAR_LEVELS_PATH: &str = "game/world/far_levels";
 const WORLD_VOL_TINT_PATH: &str = "game/world/vol_tint";
 const WORLD_STREAM_PAUSE_PATH: &str = "game/world/stream_pause";
+const WORLD_WATER_PATH: &str = "game/world/water";
 const WORLD_LOAD_RADIUS_PATH: &str = "game/world/load_radius";
 const WORLD_UNLOAD_RADIUS_PATH: &str = "game/world/unload_radius";
 const WORLD_COARSE_RADIUS_PATH: &str = "game/world/coarse_radius";
@@ -196,7 +197,8 @@ fn apply_dlss_availability(world: &World, mut model: MenuFile) -> MenuFile {
       *disabled = true;
       *selected = 0;
     }
-    return model;
+    set_rr_availability(&mut model, false);
+    model
   }
   #[cfg(feature = "dlss")]
   {
@@ -210,7 +212,21 @@ fn apply_dlss_availability(world: &World, mut model: MenuFile) -> MenuFile {
       dlss_on = supported && *selected != 0;
     }
     set_video_exclusivity(&mut model, dlss_on);
+    let rr_supported = supported
+      && world
+        .get_resource::<gate_render::dlss::DlssProbe>()
+        .is_some_and(|p| p.0.lock().expect("DLSS 探测锁").ray_reconstruction_supported);
+    set_rr_availability(&mut model, rr_supported);
     model
+  }
+}
+
+fn set_rr_availability(model: &mut MenuFile, supported: bool) {
+  if let Some(MenuNode::Toggle { checked, disabled, .. }) = model.node_mut(&split("video/rr")) {
+    *disabled = !supported;
+    if !supported {
+      *checked = false;
+    }
   }
 }
 
@@ -397,6 +413,10 @@ fn register_callbacks(world: &mut World) {
             set_video_exclusivity(&mut menu.model, dlss.mode != gate_render::DlssMode::Off);
             menu.request_rebuild();
           }
+        }
+        ("video/rr", MenuAction::Toggle(on)) => {
+          dlss.rr = *on;
+          info!("DLSS RR → {}", if *on { "on" } else { "off" });
         }
         ("render/ray/quality", MenuAction::Select(i)) => {
           let q = (*i).min(2) as u32;
@@ -859,6 +879,10 @@ fn register_callbacks(world: &mut World) {
         (WORLD_STREAM_PAUSE_PATH, MenuAction::Toggle(on)) => {
           stream.paused = *on;
           info!("流式加载 → {}", if *on { "暂停" } else { "继续" });
+        }
+        (WORLD_WATER_PATH, MenuAction::Toggle(on)) => {
+          water.set_enabled(*on);
+          info!("水模拟 → {}", if *on { "on" } else { "off（冻结）" });
         }
         (WORLD_LOAD_RADIUS_PATH, MenuAction::Value(v)) => stream.load_radius = v.round() as i32,
         (WORLD_UNLOAD_RADIUS_PATH, MenuAction::Value(v)) => stream.unload_radius = v.round() as i32,

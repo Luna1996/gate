@@ -67,7 +67,8 @@ include/nvsdk_ngx_standalone_cuda.h
 include/nvsdk_ngx_vk.h
 lib/Windows_x86_64/x64/nvsdk_ngx_d.lib
 lib/Windows_x86_64/x64/nvsdk_ngx_s.lib
-lib/Windows_x86_64/rel/nvngx_dlss.dll'
+lib/Windows_x86_64/rel/nvngx_dlss.dll
+lib/Windows_x86_64/rel/nvngx_dlssd.dll'
 
 fetched=0
 for f in $dlss_files; do

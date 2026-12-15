@@ -183,6 +183,38 @@ impl PaletteFlags {
   pub fn union(self, other: Self) -> Self {
     Self(self.0 | other.0)
   }
+
+  pub fn without(self, other: Self) -> Self {
+    Self(self.0 & !other.0)
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaterMaterials {
+  pub finite: PaletteId,
+  pub source: PaletteId,
+}
+
+impl WaterMaterials {
+  pub fn create(palette: &mut Palette, source: PaletteId) -> Option<Self> {
+    if !palette.occupied(source) {
+      return None;
+    }
+    let flags =
+      palette.get(source).flags.union(PaletteFlags::FLUID).union(PaletteFlags::TRANSMISSIVE);
+    let finite = palette.duplicate_material(
+      source,
+      flags.without(PaletteFlags::FLUID_SOURCE).union(PaletteFlags::FLUID),
+    )?;
+    let mut finite_entry = *palette.get(finite);
+    finite_entry.transmission = 255;
+    palette.set(finite, finite_entry);
+    let mut entry = *palette.get(source);
+    entry.flags = flags.union(PaletteFlags::FLUID_SOURCE);
+    entry.transmission = 255;
+    palette.set(source, entry);
+    Some(Self { finite, source })
+  }
 }
 
 pub struct Palette {
@@ -293,5 +325,20 @@ impl Palette {
   #[inline]
   pub fn is_empty_slot(&self, idx: PaletteId) -> bool {
     !self.occupied(idx)
+  }
+
+  pub fn duplicate_material(
+    &mut self,
+    source: PaletteId,
+    flags: PaletteFlags,
+  ) -> Option<PaletteId> {
+    if !self.occupied(source) {
+      return None;
+    }
+    let slot = (1..=PALETTE_INDEX_MAX).find(|&i| self.is_empty_slot(PaletteId(i)))?;
+    let mut entry = *self.get(source);
+    entry.flags = flags;
+    self.set(PaletteId(slot), entry);
+    Some(PaletteId(slot))
   }
 }

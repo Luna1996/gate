@@ -558,6 +558,47 @@ impl ChunkTree {
     )
   }
 
+  pub fn brick_solid_bounds(
+    &self,
+    local_x: i32,
+    local_y: i32,
+    local_z: i32,
+  ) -> Option<([i32; 3], [i32; 3])> {
+    let base_x = local_x - local_x.rem_euclid(BRICK_FACTOR * 4);
+    let base_y = local_y - local_y.rem_euclid(BRICK_FACTOR * 4);
+    let base_z = local_z - local_z.rem_euclid(BRICK_FACTOR * 4);
+    let mut mn = [BRICK_FACTOR * 4; 3];
+    let mut mx = [-1; 3];
+    for bz in 0..4 {
+      for by in 0..4 {
+        for bx in 0..4 {
+          let bits = self.block_solid_bits(
+            base_x + bx * BRICK_FACTOR,
+            base_y + by * BRICK_FACTOR,
+            base_z + bz * BRICK_FACTOR,
+          );
+          if bits == 0 {
+            continue;
+          }
+          for i in 0..64 {
+            if (bits >> i) & 1 == 0 {
+              continue;
+            }
+            let p = [
+              bx * BRICK_FACTOR + (i & 3),
+              by * BRICK_FACTOR + ((i >> 2) & 3),
+              bz * BRICK_FACTOR + (i >> 4),
+            ];
+            for a in 0..3 {
+              mn[a] = mn[a].min(p[a]);
+              mx[a] = mx[a].max(p[a]);
+            }
+          }
+        }
+      }
+    }
+    (mx[0] >= 0).then_some((mn, mx))
+  }
   pub fn block_solid_bits(&self, local_x: i32, local_y: i32, local_z: i32) -> u64 {
     if self.nodes.is_empty() {
       return if self.root_palette.is_air() { 0 } else { u64::MAX };

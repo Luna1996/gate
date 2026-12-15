@@ -1,5 +1,5 @@
 [workspace]
-members = ["gate-app", "gate-voxel", "gate-render", "gate-ui", "gate-physics"]
+members = ["gate-app", "gate-voxel", "gate-render", "gate-ui", "gate-physics", "gate-water"]
 exclude = ["third_party"]
 resolver = "3"
 
@@ -34,6 +34,7 @@ wgpu-profiler = { version = "0.28", features = ["tracy"] }
 tracy-client = "0.18"
 gate-voxel = { path = "gate-voxel" }
 gate-physics = { path = "gate-physics" }
+gate-water = { path = "gate-water" }
 gate-render = { path = "gate-render" }
 gate-ui = { path = "gate-ui" }
 serde = { version = "1", features = ["derive"] }

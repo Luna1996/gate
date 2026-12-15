@@ -1,11 +1,34 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use glam::{IVec3, Mat3, Vec3};
 
-use crate::chunk_tree::ChunkTree;
+use crate::chunk_tree::{BrickState, ChunkTree};
 use crate::coords::{CHUNK_SIZE, ChunkCoord, VoxelCoord};
 use crate::dirty::DirtyTracker;
 use crate::palette::{Palette, PaletteId};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+  fn write(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+  }
+
+  fn write_i32(&mut self, i: i32) {
+    self.0 = (self.0 ^ u64::from(i as u32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+  }
+
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 pub const COMP_BRICKS_PER_CHUNK: usize = 16 * 16 * 16;
 pub const COMP_BRICK_EXTENT: i32 = 16;
@@ -22,7 +45,7 @@ pub struct ResidentChange {
 
 #[derive(Debug, Clone)]
 pub struct VolumeGrid {
-  chunks: HashMap<ChunkCoord, ChunkTree>,
+  chunks: FastMap<ChunkCoord, ChunkTree>,
   palette: Palette,
   pub dirty: DirtyTracker,
   comp_layer: HashMap<ChunkCoord, Box<[u16; COMP_BRICKS_PER_CHUNK]>>,
@@ -34,11 +57,11 @@ pub struct VolumeGrid {
   resident_seq: u64,
   resident_log: Vec<ResidentChange>,
   resident_log_epoch: u64,
-  edit_aabbs: HashMap<ChunkCoord, (IVec3, IVec3)>,
+  edit_aabbs: FastMap<ChunkCoord, (IVec3, IVec3)>,
   edit_log: VecDeque<(u64, IVec3, IVec3)>,
   edit_log_seq: u64,
   stream_window: Option<(IVec3, IVec3)>,
-  empty_chunks: HashSet<ChunkCoord>,
+  empty_chunks: FastSet<ChunkCoord>,
   empty_log: Vec<ChunkCoord>,
   empty_seq: u64,
   far_level: bool,
@@ -50,7 +73,7 @@ pub struct VolumeGrid {
 impl Default for VolumeGrid {
   fn default() -> Self {
     Self {
-      chunks: HashMap::new(),
+      chunks: FastMap::default(),
       palette: Palette::default(),
       dirty: DirtyTracker::new(),
       comp_layer: HashMap::new(),
@@ -62,11 +85,11 @@ impl Default for VolumeGrid {
       resident_seq: 0,
       resident_log: Vec::new(),
       resident_log_epoch: 0,
-      edit_aabbs: HashMap::new(),
+      edit_aabbs: FastMap::default(),
       edit_log: VecDeque::new(),
       edit_log_seq: 0,
       stream_window: None,
-      empty_chunks: HashSet::new(),
+      empty_chunks: FastSet::default(),
       empty_log: Vec::new(),
       empty_seq: 0,
       far_level: false,
@@ -262,6 +285,10 @@ impl VolumeGrid {
     self.edit_generation
   }
 
+  pub fn resident_epoch(&self) -> u64 {
+    self.resident_log_epoch
+  }
+
   pub fn take_edit_aabb(&mut self, chunk: ChunkCoord) -> Option<(IVec3, IVec3)> {
     self.edit_aabbs.remove(&chunk)
   }
@@ -318,6 +345,10 @@ impl VolumeGrid {
 
   pub fn chunk_count(&self) -> usize {
     self.chunks.len()
+  }
+
+  pub fn is_chunk_loaded(&self, coord: ChunkCoord) -> bool {
+    self.chunks.contains_key(&coord) || self.empty_chunks.contains(&coord)
   }
 
   pub fn resident_seq(&self) -> u64 {
@@ -383,6 +414,7 @@ impl VolumeGrid {
     debug_assert!(!tree.is_empty(), "mount_chunk_tree 不接受空树");
     tree.mark_replaced();
     self.chunks.insert(cc, tree);
+    self.empty_chunks.remove(&cc);
     self.dirty.mark_data(cc);
     self.edit_generation = self.edit_generation.wrapping_add(applied_edits);
     self.resident_seq = self.resident_seq.wrapping_add(1);
@@ -392,6 +424,7 @@ impl VolumeGrid {
   pub fn unmount_chunk(&mut self, cc: ChunkCoord) -> bool {
     self.edit_aabbs.remove(&cc);
     self.comp_layer.remove(&cc);
+    self.empty_chunks.remove(&cc);
     let had = self.chunks.remove(&cc).is_some();
     if had {
       self.resident_seq = self.resident_seq.wrapping_add(1);
@@ -403,6 +436,7 @@ impl VolumeGrid {
   pub fn take_chunk(&mut self, cc: ChunkCoord) -> Option<ChunkTree> {
     self.edit_aabbs.remove(&cc);
     self.comp_layer.remove(&cc);
+    self.empty_chunks.remove(&cc);
     let t = self.chunks.remove(&cc);
     if t.is_some() {
       self.resident_seq = self.resident_seq.wrapping_add(1);
@@ -451,8 +485,41 @@ impl VolumeGrid {
     tree.get_brick_state(local.x, local.y, local.z, level)
   }
 
+  pub fn brick_solid_bounds(&self, voxel: IVec3) -> Option<(IVec3, IVec3)> {
+    let coord = ChunkCoord(voxel.div_euclid(IVec3::splat(CHUNK_SIZE)));
+    let tree = self.chunks.get(&coord)?;
+    let local = voxel.rem_euclid(IVec3::splat(CHUNK_SIZE));
+    let (mn, mx) = tree.brick_solid_bounds(local.x, local.y, local.z)?;
+    let brick = IVec3::new(
+      local.x - local.x.rem_euclid(crate::LEVEL_EXTENT[2]),
+      local.y - local.y.rem_euclid(crate::LEVEL_EXTENT[2]),
+      local.z - local.z.rem_euclid(crate::LEVEL_EXTENT[2]),
+    );
+    let base = coord.0 * CHUNK_SIZE + brick;
+    Some((base + IVec3::from_array(mn), base + IVec3::from_array(mx)))
+  }
   pub fn get_brick_state_extent(&self, voxel: IVec3, extent: i32) -> crate::chunk_tree::BrickState {
     self.get_brick_state(VoxelCoord::from_ivec3(voxel), crate::chunk_tree::level_of_extent(extent))
+  }
+
+  pub fn for_each_brick(&self, coord: ChunkCoord, mut f: impl FnMut(IVec3, BrickState)) -> usize {
+    let Some(tree) = self.chunks.get(&coord) else { return 0 };
+    let level = crate::chunk_tree::level_of_extent(COMP_BRICK_EXTENT);
+    let n = CHUNK_SIZE / COMP_BRICK_EXTENT;
+    let base = coord.0 * CHUNK_SIZE;
+    let mut visited = 0;
+    for bz in 0..n {
+      for by in 0..n {
+        for bx in 0..n {
+          let local =
+            IVec3::new(bx * COMP_BRICK_EXTENT, by * COMP_BRICK_EXTENT, bz * COMP_BRICK_EXTENT);
+          let state = tree.get_brick_state(local.x, local.y, local.z, level);
+          f(base + local, state);
+          visited += 1;
+        }
+      }
+    }
+    visited
   }
 
   pub fn block_solid_bits(&self, voxel: IVec3) -> u64 {
@@ -467,6 +534,7 @@ impl VolumeGrid {
     let local = voxel.in_chunk();
 
     let tree = self.chunks.entry(chunk).or_insert_with(ChunkTree::empty);
+    self.empty_chunks.remove(&chunk);
     if tree.set_voxel(local.x, local.y, local.z, palette) {
       self.dirty.mark_data(chunk);
       self.note_edit(chunk, chunk.0 * CHUNK_SIZE + local);
@@ -479,6 +547,33 @@ impl VolumeGrid {
 
   pub fn set_voxel_ivec3(&mut self, pos: IVec3, palette: PaletteId) -> Option<DirtyEdit> {
     self.set_voxel(VoxelCoord::from_ivec3(pos), palette)
+  }
+
+  pub fn write_cells_untracked(&mut self, cells: &[(IVec3, PaletteId)]) -> usize {
+    let mut changed = 0;
+    let mut marked: Option<ChunkCoord> = None;
+    for &(pos, palette) in cells {
+      let cc = ChunkCoord(pos.div_euclid(IVec3::splat(CHUNK_SIZE)));
+      let local = pos.rem_euclid(IVec3::splat(CHUNK_SIZE));
+      let emptied = {
+        let Some(tree) = self.chunks.get_mut(&cc) else { continue };
+        if !tree.set_voxel(local.x, local.y, local.z, palette) {
+          continue;
+        }
+        changed += 1;
+        tree.is_empty()
+      };
+      if emptied {
+        self.chunks.remove(&cc);
+        self.mark_empty_chunk(cc);
+        self.dirty.mark_data(cc);
+        marked = Some(cc);
+      } else if marked != Some(cc) {
+        self.dirty.mark_data(cc);
+        marked = Some(cc);
+      }
+    }
+    changed
   }
 
   pub fn set_brick_voxels(&mut self, voxel: IVec3, inside: u64, palette: PaletteId) -> u32 {
@@ -497,6 +592,7 @@ impl VolumeGrid {
       }
     };
     if changed > 0 {
+      self.empty_chunks.remove(&cc);
       self.dirty.mark_data(cc);
       self.note_edit_box(cc, voxel, voxel + IVec3::splat(EXT));
       self.edit_generation = self.edit_generation.wrapping_add(1);
@@ -538,6 +634,7 @@ impl VolumeGrid {
       }
     };
     if changed {
+      self.empty_chunks.remove(&cc);
       self.dirty.mark_data(cc);
       if log {
         self.note_edit_box(cc, voxel, voxel + IVec3::splat(extent));
@@ -556,6 +653,7 @@ impl VolumeGrid {
     if tree.clear_voxel(local.x, local.y, local.z) {
       if tree.is_empty() {
         self.chunks.remove(&chunk);
+        self.mark_empty_chunk(chunk);
       }
       self.dirty.mark_data(chunk);
       self.note_edit(chunk, chunk.0 * CHUNK_SIZE + local);

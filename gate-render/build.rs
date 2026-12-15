@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 const ENTRY_POINTS: &[&str] = &[
   "dda_visible",
+  "rt_visible",
   "sun_gather",
   "dda_shadow",
+  "rt_shadow",
   "dda_shade",
   "dda_glass",
   "dda_refl",
@@ -18,6 +20,7 @@ const ENTRY_POINTS: &[&str] = &[
   "gi_restir_temporal",
   "gi_restir_spatial",
   "gi_resolve",
+  "gi_sweep",
   "gi_merge_drain",
   "godray_main",
   "godray_blur_a",

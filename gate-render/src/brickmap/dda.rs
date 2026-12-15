@@ -64,6 +64,7 @@ impl DlssMode {
 pub struct DlssSettings {
   pub mode: DlssMode,
   pub supported: bool,
+  pub rr: bool,
 }
 
 #[derive(Resource, Default)]
@@ -258,6 +259,16 @@ pub struct DdaViewUniform {
   pub dlss: Vec4,
 }
 
+#[derive(Resource, Clone, Copy)]
+pub struct DlssCameraRows {
+  pub world_to_view: [f32; 16],
+  pub view_to_clip: [f32; 16],
+}
+
+fn mat_rows(m: Mat4) -> [f32; 16] {
+  m.transpose().to_cols_array()
+}
+
 use crate::brickmap::consts::{DDA_BEAM, DDA_DIR_LUT, DDA_LOD, EYE_ADAPT};
 
 pub fn px_ang(render_h: f32) -> f32 {
@@ -420,8 +431,21 @@ pub(crate) struct AuxTexCache {
   pub(crate) dlss_mvec_view: Option<TextureView>,
   dlss_depth: Option<Texture>,
   pub(crate) dlss_depth_view: Option<TextureView>,
+  gbuf_albedo: Option<Texture>,
+  pub(crate) gbuf_albedo_view: Option<TextureView>,
+  gbuf_spec: Option<Texture>,
+  pub(crate) gbuf_spec_view: Option<TextureView>,
+  gbuf_nrm: Option<Texture>,
+  pub(crate) gbuf_nrm_view: Option<TextureView>,
+  gbuf_pre: Option<Texture>,
+  pub(crate) gbuf_pre_view: Option<TextureView>,
+  gbuf_overlay: Option<Texture>,
+  pub(crate) gbuf_overlay_view: Option<TextureView>,
+  gbuf_spec_hit: Option<Texture>,
+  pub(crate) gbuf_spec_hit_view: Option<TextureView>,
   perf_size: UVec2,
   perf_bg0: Option<BindGroup>,
+  perf_rt_bg0: Option<BindGroup>,
   water_buf: Option<UniformBuffer<WaterUniform>>,
 }
 
@@ -509,7 +533,10 @@ pub(crate) struct DdaPipelines {
 
   eye_layout: BindGroupLayoutDescriptor,
   bg0_perf_layout: BindGroupLayoutDescriptor,
+  bg0_rt_layout: BindGroupLayoutDescriptor,
   visible_pipeline: ComputePipe,
+  rt_visible_pipeline: ComputePipe,
+  rt_shadow_pipeline: ComputePipe,
   sun_pipeline: ComputePipe,
   shadow_pipeline: ComputePipe,
   shade_pipeline: ComputePipe,
@@ -695,6 +722,12 @@ fn extract_camera_config(
     uniform.dlss = j.extend(frame.out_size.x as f32).extend(frame.out_size.y as f32);
   }
   commands.insert_resource(uniform);
+  let view = view::look_at_mat4(cfg.position_world, cfg.position_world + cfg.forward, Vec3::Y);
+  let proj = cfg.view_proj * view.inverse();
+  commands.insert_resource(DlssCameraRows {
+    world_to_view: mat_rows(view),
+    view_to_clip: mat_rows(proj),
+  });
 }
 
 fn post_layout() -> BindGroupLayoutDescriptor {
@@ -859,7 +892,35 @@ pub(crate) fn init_dda_pipelines(
     },
     count: None,
   });
+  for (binding, format) in [
+    (41, TextureFormat::Rgba8Unorm),
+    (42, TextureFormat::Rgba8Unorm),
+    (43, TextureFormat::Rgba16Float),
+    (44, TextureFormat::Rgba16Float),
+    (45, TextureFormat::Rgba16Float),
+    (46, TextureFormat::R32Float),
+  ] {
+    bg0_perf_entries.push(BindGroupLayoutEntry {
+      binding,
+      visibility: ShaderStages::COMPUTE,
+      ty: BindingType::StorageTexture {
+        access: StorageTextureAccess::WriteOnly,
+        format,
+        view_dimension: TextureViewDimension::D2,
+      },
+      count: None,
+    });
+  }
   let bg0_perf = BindGroupLayoutDescriptor::new("DdaBg0Perf", &bg0_perf_entries);
+
+  let mut bg0_rt_entries = bg0_perf_entries.clone();
+  bg0_rt_entries.push(BindGroupLayoutEntry {
+    binding: 40,
+    visibility: ShaderStages::COMPUTE,
+    ty: BindingType::AccelerationStructure { vertex_return: false },
+    count: None,
+  });
+  let bg0_rt = BindGroupLayoutDescriptor::new("DdaBg0Rt", &bg0_rt_entries);
 
   let mut bg0_gi_entries: Vec<BindGroupLayoutEntry> = Vec::new();
   bg0_gi_entries.push(BindGroupLayoutEntry {
@@ -1096,6 +1157,16 @@ pub(crate) fn init_dda_pipelines(
     },
     count: None,
   });
+  refl_read_entries.push(BindGroupLayoutEntry {
+    binding: 25,
+    visibility: ShaderStages::COMPUTE,
+    ty: BindingType::StorageTexture {
+      access: StorageTextureAccess::WriteOnly,
+      format: TextureFormat::R32Float,
+      view_dimension: TextureViewDimension::D2,
+    },
+    count: None,
+  });
   let refl_read = BindGroupLayoutDescriptor::new("DdaBg7ReflRead", &refl_read_entries);
 
   let blit = BindGroupLayoutDescriptor::new(
@@ -1165,7 +1236,25 @@ pub(crate) fn init_dda_pipelines(
   let sun = pipe("gate_sun_gather", dda_layouts_perf.clone(), "sun_gather");
   let shadow = pipe("gate_dda_shadow", dda_layouts_perf.clone(), "dda_shadow");
   let shade = pipe("gate_dda_shade", dda_layouts_perf.clone(), "dda_shade");
-  let glass = pipe("gate_dda_glass", dda_layouts_perf, "dda_glass");
+  let glass = pipe("gate_dda_glass", dda_layouts_perf.clone(), "dda_glass");
+  let rt_visible = pipe(
+    "gate_rt_visible",
+    {
+      let mut v = dda_layouts_perf.clone();
+      v[0] = bg0_rt.clone();
+      v
+    },
+    "rt_visible",
+  );
+  let rt_shadow = pipe(
+    "gate_rt_shadow",
+    {
+      let mut v = dda_layouts_perf;
+      v[0] = bg0_rt.clone();
+      v
+    },
+    "rt_shadow",
+  );
 
   let refl = pipe("gate_dda_refl", refl_layouts.clone(), "dda_refl");
   let compose = pipe("gate_dda_refl_compose", refl_layouts, "dda_refl_compose");
@@ -1227,7 +1316,10 @@ pub(crate) fn init_dda_pipelines(
     blit_layout: blit,
     eye_layout: eye,
     bg0_perf_layout: bg0_perf,
+    bg0_rt_layout: bg0_rt,
     visible_pipeline: visible,
+    rt_visible_pipeline: rt_visible,
+    rt_shadow_pipeline: rt_shadow,
     sun_pipeline: sun,
     shadow_pipeline: shadow,
     shade_pipeline: shade,
@@ -1292,6 +1384,7 @@ pub(crate) struct PrepareDdaBindGroupsParams<'w, 's> {
   tune: DdaTune<'w>,
   beam_cache: ResMut<'w, AuxTexCache>,
   dlss_src: Res<'w, DlssBlitSource>,
+  rt: Option<Res<'w, crate::rt::RtWorld>>,
 }
 
 pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
@@ -1316,6 +1409,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     tune,
     mut beam_cache,
     dlss_src,
+    rt,
   } = p;
   let Some(images) = images else {
     bevy::log::info_once!("DDA prepare: no DdaImages");
@@ -1512,6 +1606,24 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     let depth = make("gate_dlss_depth", TextureFormat::R32Float);
     beam_cache.dlss_depth_view = Some(depth.create_view(&TextureViewDescriptor::default()));
     beam_cache.dlss_depth = Some(depth);
+    let albedo = make("gate_gbuf_albedo", TextureFormat::Rgba8Unorm);
+    beam_cache.gbuf_albedo_view = Some(albedo.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_albedo = Some(albedo);
+    let spec = make("gate_gbuf_spec", TextureFormat::Rgba8Unorm);
+    beam_cache.gbuf_spec_view = Some(spec.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_spec = Some(spec);
+    let gnrm = make("gate_gbuf_nrm", TextureFormat::Rgba16Float);
+    beam_cache.gbuf_nrm_view = Some(gnrm.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_nrm = Some(gnrm);
+    let gpre = make("gate_gbuf_pre", TextureFormat::Rgba16Float);
+    beam_cache.gbuf_pre_view = Some(gpre.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_pre = Some(gpre);
+    let gover = make("gate_gbuf_over", TextureFormat::Rgba16Float);
+    beam_cache.gbuf_overlay_view = Some(gover.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_overlay = Some(gover);
+    let gsh = make("gate_gbuf_spec_hit", TextureFormat::R32Float);
+    beam_cache.gbuf_spec_hit_view = Some(gsh.create_view(&TextureViewDescriptor::default()));
+    beam_cache.gbuf_spec_hit = Some(gsh);
     beam_cache.perf_size = scale.size;
   }
 
@@ -1634,7 +1746,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     water_buf.write_buffer(&render_device, &queue);
   }
 
-  let perf_bg0 = if let (
+  let perf_entries = if let (
     Some(vis),
     Some(nrm),
     Some(sh),
@@ -1643,6 +1755,12 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     Some(mvec),
     Some(dep),
     Some(wbuf),
+    Some(gal),
+    Some(gsp),
+    Some(gnm),
+    Some(gpre),
+    Some(gov),
+    Some(gsh),
   ) = (
     beam_cache.perf_vis_view.as_ref(),
     beam_cache.perf_nrm_view.as_ref(),
@@ -1652,8 +1770,13 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     beam_cache.dlss_mvec_view.as_ref(),
     beam_cache.dlss_depth_view.as_ref(),
     beam_cache.water_buf.as_ref(),
+    beam_cache.gbuf_albedo_view.as_ref(),
+    beam_cache.gbuf_spec_view.as_ref(),
+    beam_cache.gbuf_nrm_view.as_ref(),
+    beam_cache.gbuf_pre_view.as_ref(),
+    beam_cache.gbuf_overlay_view.as_ref(),
+    beam_cache.gbuf_spec_hit_view.as_ref(),
   ) {
-    let layout = pipeline_cache.get_bind_group_layout(&pipelines.bg0_perf_layout);
     let mut entries: Vec<BindGroupEntry> = BindGroupEntries::sequential((
       beam_cache.out_base_view.as_ref().expect("out_base view 未建"),
       &u,
@@ -1670,11 +1793,37 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     entries.push(BindGroupEntry { binding: 35, resource: BindingResource::TextureView(mvec) });
     entries.push(BindGroupEntry { binding: 36, resource: BindingResource::TextureView(dep) });
     entries.push(BindGroupEntry { binding: 37, resource: wbuf.binding().expect("water uniform") });
-    Some(render_device.create_bind_group(None, &layout, &entries))
+    entries.push(BindGroupEntry { binding: 41, resource: BindingResource::TextureView(gal) });
+    entries.push(BindGroupEntry { binding: 42, resource: BindingResource::TextureView(gsp) });
+    entries.push(BindGroupEntry { binding: 43, resource: BindingResource::TextureView(gnm) });
+    entries.push(BindGroupEntry { binding: 44, resource: BindingResource::TextureView(gpre) });
+    entries.push(BindGroupEntry { binding: 45, resource: BindingResource::TextureView(gov) });
+    entries.push(BindGroupEntry { binding: 46, resource: BindingResource::TextureView(gsh) });
+    Some(entries)
   } else {
     None
   };
-  beam_cache.perf_bg0 = perf_bg0;
+  let (perf_bg0_new, perf_rt_bg0_new) = {
+    let perf_bg0_new = perf_entries.as_ref().map(|entries| {
+      let layout = pipeline_cache.get_bind_group_layout(&pipelines.bg0_perf_layout);
+      render_device.create_bind_group(None, &layout, entries)
+    });
+    let perf_rt_bg0_new = match (perf_entries.as_ref(), rt.as_ref().and_then(|w| w.tlas())) {
+      (Some(entries), Some(tlas)) => {
+        let mut entries = entries.clone();
+        entries.push(BindGroupEntry {
+          binding: 40,
+          resource: BindingResource::AccelerationStructure(tlas),
+        });
+        let layout = pipeline_cache.get_bind_group_layout(&pipelines.bg0_rt_layout);
+        Some(render_device.create_bind_group(None, &layout, &entries))
+      }
+      _ => None,
+    };
+    (perf_bg0_new, perf_rt_bg0_new)
+  };
+  beam_cache.perf_bg0 = perf_bg0_new;
+  beam_cache.perf_rt_bg0 = perf_rt_bg0_new;
 
   let (refl_write_bg, refl_read_bg) = if let (
     Some(req),
@@ -1684,6 +1833,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     Some(meta),
     Some(cfg),
     Some(base_view),
+    Some(gsh),
   ) = (
     beam_cache.refl_req.as_ref(),
     beam_cache.refl_sum.as_ref(),
@@ -1692,6 +1842,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     beam_cache.refl_meta.as_ref(),
     beam_cache.refl_cfg.as_ref(),
     beam_cache.out_base_view.as_ref(),
+    beam_cache.gbuf_spec_hit_view.as_ref(),
   ) {
     let wl = pipeline_cache.get_bind_group_layout(&pipelines.refl_write_layout);
     let rl = pipeline_cache.get_bind_group_layout(&pipelines.refl_read_layout);
@@ -1723,6 +1874,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
         },
         BindGroupEntry { binding: 21, resource: BindingResource::TextureView(base_view) },
         BindGroupEntry { binding: 22, resource: sum.as_entire_binding() },
+        BindGroupEntry { binding: 25, resource: BindingResource::TextureView(gsh) },
       ],
     );
     (Some(wbg), Some(rbg))
@@ -2067,6 +2219,7 @@ fn dda_pipelines_ready(cx: &DdaReadyCtx<'_>) -> bool {
       && all(&bg.restir_temporal_pipeline)
       && all(&bg.restir_spatial_pipeline)
       && all(&bg.merge_pipeline)
+      && all(&bg.sweep_pipeline)
   });
   comp(&cx.pipelines.visible_pipeline)
     && comp(&cx.pipelines.sun_pipeline)
@@ -2256,20 +2409,25 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
   if !all_ready {
     return;
   }
+  let rt_pipe = pipelines.rt_visible_pipeline.get(&pipeline_cache);
+  let rt_bg = aux.as_ref().and_then(|a| a.perf_rt_bg0.as_ref());
+  let use_rt = crate::rt::rt_enabled() && rt_pipe.is_some() && rt_bg.is_some();
   if let (Some(vis_pipe), Some(sun_pipe), Some(shadow_pipe), Some(shade_pipe), Some(glass_pipe)) =
     perf_pipes
     && let Some(pbg0) = perf_bg0
   {
+    let vis_pipe_now = if use_rt { rt_pipe.expect("rt pipeline") } else { vis_pipe };
+    let vis_bg0_now = if use_rt { rt_bg.expect("rt bg0") } else { pbg0 };
     crate::profiler::gpu_compute_pass(
       &mut profiler,
       ctx.command_encoder(),
       "gate_dda_visible",
       |pass| {
-        pass.set_pipeline(vis_pipe);
+        pass.set_pipeline(vis_pipe_now);
         bind_perf_groups(
           pass,
           &PerfBinds {
-            bg0: pbg0,
+            bg0: vis_bg0_now,
             bg1: &bg1.0,
             bg2: &bg2.0,
             bg3: &bg3.0,
@@ -2304,16 +2462,25 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
         pass.dispatch_workgroups(sx, sy, 1);
       },
     );
+    let rt_shadow_pipe = if use_rt && crate::rt::rt_shadow_enabled() {
+      pipelines.rt_shadow_pipeline.get(&pipeline_cache)
+    } else {
+      None
+    };
+    let (shadow_pipe_now, shadow_bg0_now) = match (rt_shadow_pipe, rt_bg) {
+      (Some(p), Some(b)) => (p, b),
+      _ => (shadow_pipe, pbg0),
+    };
     crate::profiler::gpu_compute_pass(
       &mut profiler,
       ctx.command_encoder(),
       "gate_dda_shadow",
       |pass| {
-        pass.set_pipeline(shadow_pipe);
+        pass.set_pipeline(shadow_pipe_now);
         bind_perf_groups(
           pass,
           &PerfBinds {
-            bg0: pbg0,
+            bg0: shadow_bg0_now,
             bg1: &bg1.0,
             bg2: &bg2.0,
             bg3: &bg3.0,
@@ -2475,7 +2642,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
         );
       }
       if let Some(pipe) = bg4.merge_pipeline.as_ref().and_then(|p| p.get(&pipeline_cache)) {
-        let groups = crate::gi::GI_MERGE_SLOTS.div_ceil(64);
+        let groups = crate::gi::GI_MERGE_SLOTS.div_ceil(64).min(1024);
         crate::profiler::gpu_compute_pass(
           &mut profiler,
           ctx.command_encoder(),
@@ -2502,7 +2669,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
   }
 
   if let Some(pipe) = bg4.resolve_pipeline.as_ref().and_then(|p| p.get(&pipeline_cache)) {
-    let groups = bg4.slots().div_ceil(64);
+    let groups = bg4.slots().div_ceil(64).min(4096);
     crate::profiler::gpu_compute_pass(
       &mut profiler,
       ctx.command_encoder(),
@@ -2518,6 +2685,27 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
         pass.dispatch_workgroups(groups, 1, 1);
       },
     );
+  }
+  if let Some(pipe) = bg4.sweep_pipeline.as_ref().and_then(|p| p.get(&pipeline_cache)) {
+    let groups = bg4.slots().div_ceil(16).div_ceil(64);
+    crate::profiler::gpu_compute_pass(
+      &mut profiler,
+      ctx.command_encoder(),
+      "gate_gi_sweep",
+      |pass| {
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, gi_view_bg, &[]);
+        pass.set_bind_group(1, &bg1.0, &[]);
+        pass.set_bind_group(2, &bg2.0, &[]);
+        pass.set_bind_group(3, &bg3.0, &[]);
+        pass.set_bind_group(4, gi_b0, &[]);
+        pass.set_bind_group(5, b5, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+      },
+    );
+  }
+  if let Some(dirty) = bg4.dirty_buffer() {
+    ctx.command_encoder().clear_buffer(dirty, 0, Some(4));
   }
 
   if refl_ok

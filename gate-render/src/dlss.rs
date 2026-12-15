@@ -10,8 +10,8 @@ use bevy::render::{
 use glam::Mat4;
 
 use crate::brickmap::dda::{
-  AuxTexCache, DdaColorView, DdaViewUniform, DlssBlitSource, DlssFrame, DlssMode, DlssSettings,
-  RenderScale,
+  AuxTexCache, DdaColorView, DdaViewUniform, DlssBlitSource, DlssCameraRows, DlssFrame, DlssMode,
+  DlssSettings, RenderScale,
 };
 
 fn ngx_project_id() -> uuid::Uuid {
@@ -73,9 +73,24 @@ impl Plugin for DlssInitPlugin {
   }
 }
 
+enum Upscaler {
+  Sr(dlss_wgpu::super_resolution::DlssSuperResolution),
+  Rr(dlss_wgpu::ray_reconstruction::DlssRayReconstruction),
+}
+
+impl Upscaler {
+  fn render_resolution(&self) -> [u32; 2] {
+    match self {
+      Upscaler::Sr(sr) => sr.render_resolution(),
+      Upscaler::Rr(rr) => rr.render_resolution(),
+    }
+  }
+}
+
 struct SrCtx {
-  dlss: dlss_wgpu::super_resolution::DlssSuperResolution,
+  up: Upscaler,
   mode: DlssMode,
+  rr: bool,
   out_size: UVec2,
   out_view: std::sync::Arc<TextureView>,
 }
@@ -138,6 +153,7 @@ fn sync_dlss_ctx(
   mut gpu: ResMut<DlssGpu>,
   device: Res<RenderDevice>,
   queue: Res<RenderQueue>,
+  probe: Option<Res<DlssProbe>>,
 ) {
   let want = frame.active && frame.out_size.x > 0 && frame.out_size.y > 0 && gpu.sdk.is_some();
   if !want {
@@ -147,23 +163,47 @@ fn sync_dlss_ctx(
     }
     return;
   }
-  if gpu.ctx.as_ref().is_some_and(|c| c.mode == settings.mode && c.out_size == frame.out_size) {
+  let use_rr = (settings.rr || std::env::var_os("GATE_RR").is_some())
+    && probe
+      .as_ref()
+      .is_some_and(|p| p.0.lock().expect("DLSS 探测锁").ray_reconstruction_supported);
+  if gpu
+    .ctx
+    .as_ref()
+    .is_some_and(|c| c.mode == settings.mode && c.rr == use_rr && c.out_size == frame.out_size)
+  {
     let view = gpu.ctx.as_ref().expect("ctx 已检查").out_view.clone();
     commands.insert_resource(DlssBlitSource(Some(view)));
     return;
   }
   let Some(sdk) = gpu.sdk.clone() else { return };
   let out = [frame.out_size.x, frame.out_size.y];
-  match dlss_wgpu::super_resolution::DlssSuperResolution::new(
-    out,
-    perf_quality(settings.mode),
-    dlss_wgpu::DlssFeatureFlags::AutoExposure
-      | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors,
-    sdk,
-    device.wgpu_device(),
-    &queue,
-  ) {
-    Ok(dlss) => {
+  let created = if use_rr {
+    dlss_wgpu::ray_reconstruction::DlssRayReconstruction::new(
+      out,
+      perf_quality(settings.mode),
+      dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors,
+      dlss_wgpu::ray_reconstruction::DlssRayReconstructionRoughnessMode::Packed,
+      dlss_wgpu::ray_reconstruction::DlssRayReconstructionDepthMode::Linear,
+      sdk,
+      device.wgpu_device(),
+      &queue,
+    )
+    .map(Upscaler::Rr)
+  } else {
+    dlss_wgpu::super_resolution::DlssSuperResolution::new(
+      out,
+      perf_quality(settings.mode),
+      dlss_wgpu::DlssFeatureFlags::AutoExposure
+        | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors,
+      sdk,
+      device.wgpu_device(),
+      &queue,
+    )
+    .map(Upscaler::Sr)
+  };
+  match created {
+    Ok(up) => {
       let tex = device.create_texture(&TextureDescriptor {
         label: Some("gate_dlss_out"),
         size: Extent3d { width: out[0], height: out[1], depth_or_array_layers: 1 },
@@ -175,15 +215,20 @@ fn sync_dlss_ctx(
         view_formats: &[],
       });
       let view = tex.create_view(&TextureViewDescriptor::default());
-      let rr = dlss.render_resolution();
+      let rr = up.render_resolution();
       info!(
         target: "gate",
-        "DLSS 上下文 → {}×{}（档位 {:?}，建议内部渲染 {}×{}）",
-        out[0], out[1], settings.mode, rr[0], rr[1]
+        "DLSS 上下文 → {}×{}（档位 {:?}，{}，建议内部渲染 {}×{}）",
+        out[0], out[1], settings.mode, if use_rr { "RR" } else { "SR" }, rr[0], rr[1]
       );
       let view = std::sync::Arc::new(view);
-      gpu.ctx =
-        Some(SrCtx { dlss, mode: settings.mode, out_size: frame.out_size, out_view: view.clone() });
+      gpu.ctx = Some(SrCtx {
+        up,
+        mode: settings.mode,
+        rr: use_rr,
+        out_size: frame.out_size,
+        out_view: view.clone(),
+      });
       gpu.reset = true;
       gpu.prev_vp = None;
       commands.insert_resource(DlssBlitSource(Some(view)));
@@ -197,15 +242,18 @@ fn sync_dlss_ctx(
 
 static EVAL_FAIL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-fn dispatch_dlss_eval(
-  mut ctx: RenderContext,
-  mut gpu: ResMut<DlssGpu>,
-  color: Option<Res<DdaColorView>>,
-  aux: Option<Res<AuxTexCache>>,
-  view: Option<Res<DdaViewUniform>>,
-  scale: Res<RenderScale>,
-  adapter: Res<RenderAdapter>,
-) {
+#[derive(bevy::ecs::system::SystemParam)]
+struct DlssEvalInputs<'w> {
+  color: Option<Res<'w, DdaColorView>>,
+  aux: Option<Res<'w, AuxTexCache>>,
+  view: Option<Res<'w, DdaViewUniform>>,
+  cam: Option<Res<'w, DlssCameraRows>>,
+  scale: Res<'w, RenderScale>,
+  adapter: Res<'w, RenderAdapter>,
+}
+
+fn dispatch_dlss_eval(mut ctx: RenderContext, mut gpu: ResMut<DlssGpu>, inputs: DlssEvalInputs) {
+  let DlssEvalInputs { color, aux, view, cam, scale, adapter } = inputs;
   let (Some(color), Some(aux), Some(view)) =
     (color.as_deref().map(|c| c.0.clone()), aux.as_deref(), view.as_deref().copied())
   else {
@@ -235,20 +283,73 @@ fn dispatch_dlss_eval(
   gpu.prev_vp = Some(view.view_proj);
   let mv_scale =
     [-(scale.size.x as f32 / sr.out_size.x as f32), -(scale.size.y as f32 / sr.out_size.y as f32)];
-  let params = dlss_wgpu::super_resolution::DlssSuperResolutionRenderParameters {
-    color: &color,
-    depth,
-    motion_vectors: mvec,
-    exposure: dlss_wgpu::super_resolution::DlssSuperResolutionExposure::Automatic,
-    bias: None,
-    dlss_output: &sr.out_view,
-    reset,
-    jitter_offset: [-view.dlss.x, -view.dlss.y],
-    partial_texture_size: Some([scale.size.x, scale.size.y]),
-    motion_vector_scale: Some(mv_scale),
-  };
   gpu.reset = false;
-  match sr.dlss.render(params, ctx.command_encoder(), &adapter) {
+  let result = match &mut sr.up {
+    Upscaler::Sr(dlss) => {
+      let params = dlss_wgpu::super_resolution::DlssSuperResolutionRenderParameters {
+        color: &color,
+        depth,
+        motion_vectors: mvec,
+        exposure: dlss_wgpu::super_resolution::DlssSuperResolutionExposure::Automatic,
+        bias: None,
+        dlss_output: &sr.out_view,
+        reset,
+        jitter_offset: [-view.dlss.x, -view.dlss.y],
+        partial_texture_size: Some([scale.size.x, scale.size.y]),
+        motion_vector_scale: Some(mv_scale),
+      };
+      dlss.render(params, ctx.command_encoder(), &adapter)
+    }
+    Upscaler::Rr(rr) => {
+      let (Some(albedo), Some(spec), Some(nrm)) =
+        (aux.gbuf_albedo_view.as_ref(), aux.gbuf_spec_view.as_ref(), aux.gbuf_nrm_view.as_ref())
+      else {
+        gpu.ctx = Some(sr);
+        return;
+      };
+      let overlay = aux.gbuf_overlay_view.as_ref().map(|v| {
+        dlss_wgpu::ray_reconstruction::DlssRayReconstructionTransparencyOverlay::Premultiplied(v)
+      });
+      let params = dlss_wgpu::ray_reconstruction::DlssRayReconstructionRenderParameters {
+        diffuse_albedo: albedo,
+        specular_albedo: spec,
+        normals: nrm,
+        roughness: None,
+        color: &color,
+        depth,
+        motion_vectors: mvec,
+        specular_guide: cam
+          .as_deref()
+          .zip(aux.gbuf_spec_hit_view.as_ref())
+          .map(|(cam, hit)| {
+            dlss_wgpu::ray_reconstruction::DlssRayReconstructionSpecularGuide::SpecularHitDistance {
+              texture_view: hit,
+              world_to_view_rows_array: cam.world_to_view,
+              view_to_clip_rows_array: cam.view_to_clip,
+            }
+          })
+          .unwrap_or(
+            dlss_wgpu::ray_reconstruction::DlssRayReconstructionSpecularGuide::SpecularMotionVectors(
+              mvec,
+            ),
+          ),
+        transparency_overlay: overlay,
+        color_before_transparency: aux.gbuf_pre_view.as_deref(),
+        screen_space_subsurface_scattering_guide: None,
+        depth_of_field_guide: None,
+        responsivity_mask: None,
+        alpha: None,
+        dlss_output_alpha: None,
+        dlss_output: &sr.out_view,
+        reset,
+        jitter_offset: [-view.dlss.x, -view.dlss.y],
+        partial_texture_size: Some([scale.size.x, scale.size.y]),
+        motion_vector_scale: Some(mv_scale),
+      };
+      rr.render(params, ctx.command_encoder(), &adapter)
+    }
+  };
+  match result {
     Ok(cb) => ctx.add_command_buffer(cb),
     Err(e) => {
       if EVAL_FAIL.set(()).is_ok() {

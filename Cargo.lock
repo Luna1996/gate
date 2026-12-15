@@ -2648,6 +2648,7 @@ dependencies = [
  "gate-render",
  "gate-ui",
  "gate-voxel",
+ "gate-water",
  "glam",
  "png",
  "rayon",
@@ -2679,6 +2680,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bevy",
+ "bytemuck",
  "dlss_wgpu",
  "gate-voxel",
  "glam",
@@ -2711,6 +2713,14 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "rayon",
+]
+
+[[package]]
+name = "gate-water"
+version = "0.1.0"
+dependencies = [
+ "gate-voxel",
+ "glam",
 ]
 
 [[package]]

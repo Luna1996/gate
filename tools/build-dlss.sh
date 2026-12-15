@@ -73,8 +73,11 @@ else
 
   # NGX 运行时 DLL 与 exe 同目录（缺失时 NGX 探测失败、自动回退普通 blit）
   cp -f deps/DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll "target/$target_dir/$profile/"
+cp -f deps/DLSS/lib/Windows_x86_64/rel/nvngx_dlssd.dll "target/$target_dir/$profile/"
   bin="target/$target_dir/$profile/gate-app.exe"
 fi
 
 echo "OK: $root/$bin"
 if [ "$run" = 1 ]; then exec "$bin"; fi
+
+

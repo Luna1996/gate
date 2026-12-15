@@ -1,16 +1,18 @@
-import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, refl_ray, out_base_tex, BASE_FLAG_IMPLICIT_NORMAL, BASE_FLAG_SHADOW, BASE_FLAG_SOFT_SHADOW, BASE_FLAG_VOL_TINT, BEAM_BACKOFF, BEAM_DIV, beam_depth, cloud_tex_scene, dda_hit, dda_vis, dda_nrm, dda_shadow_tex, dlss_depth_tex, dlss_mvec_tex, gi_merge_req, glass_req, glass_meta, eye_adapt, eye_adapt_ro, fog_tex, gi_stats, gi_u, irc, light_samp, light_u, lod_diag, out_base, out_tex, out_tex_src, post_dst, post_final, post_samp, post_src0, post_src1, post_u, view_u, water_u};
+import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, refl_ray, refl_spec_hit, out_base_tex, BASE_FLAG_IMPLICIT_NORMAL, BASE_FLAG_SHADOW, BASE_FLAG_SOFT_SHADOW, BASE_FLAG_VOL_TINT, BEAM_BACKOFF, BEAM_DIV, beam_depth, cloud_tex_scene, dda_hit, dda_vis, dda_nrm, dda_shadow_tex, dlss_depth_tex, dlss_mvec_tex, gi_merge_req, glass_req, glass_meta, eye_adapt, eye_adapt_ro, fog_tex, gi_stats, gi_u, irc, irc_dirty, light_samp, light_u, lod_diag, out_base, out_tex, out_tex_src, post_dst, post_final, post_samp, post_src0, post_src1, post_u, view_u, water_u};
 import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, dither3, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
 import package::gi::common::{gi_ambient_fallback, gi_div, gi_emit_gain, gi_enabled, gi_jitter, gi_key0, gi_key1, gi_key_ok, gi_mix, gi_pose_salt, gi_rand2, gi_record_pixel, gi_sample_base, gi_sample_boost, gi_unkey_voxel};
 import package::gi::consts::{GI_LUMA, GI_NEE_STATIC, GI_PI, GI_SAMPLE_CLAMP, GI_SKY_AMBIENT, GI_SPP_MAX, GI_STAT_RAYS, GI_STAT_RES_SPATIAL, GI_STAT_RES_TEMPORAL, IRC_WORDS, SHADOW_SURFACE_EPS, SUN_DIV};
-import package::gi::irc::{irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_sun_lookup, sun_addr};
+import package::gi::irc::{irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
 import package::gi::light::{lt_hit_weight, lt_nee, lt_pick, lt_register, lt_sweep_slot};
 import package::gi::ray::{gi_accumulate, gi_leaf_indirect, gi_origin, gi_surface};
 import package::gi::sun::{sun_gather_cell};
-import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin, res_direct, res_finish, res_load_cur, res_load_prev, res_load_tmp, res_none, res_store_cur, res_store_tmp};
+import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin, res_direct, res_finish, res_load_cur, res_load_prev, res_load_tmp, res_none, res_store_cur, res_store_next, res_store_tmp, RES_SPATIAL_TAPS};
 import package::brickmap::{Grid, sample_brickmap};
 import package::trace::{LOD_DIAG, diag_sampled, make_grid, medium_of};
 import package::volumetric::{cloud_render, cloud_sun_shadow, godray_pass_blur_a, godray_pass_blur_b, godray_pass_mask, godray_sample_bilinear, sky_ambient, sky_primary, sky_scatter};
 import package::world::{voxel_normal_fast, WorldHit, camera_solid_pal, face_normal_world, surface_offset, vol_tint_color, voxel_at_point, voxel_center_world, voxel_normal, world_cfg_full, world_cfg_primary, world_cfg_reflect, world_miss, world_raycast, world_trace_glass_grid, world_trace_glass_path, world_trace_medium_scene};
+
+enable wgpu_ray_query;
 
 @compute @workgroup_size(8, 8, 1)
 fn beam_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -166,6 +168,7 @@ fn refl_first_lookup(k0: u32, k1: u32) -> u32 {
   }
   return REFL_FIRST_NONE;
 }
+
 const REFL_FAR_T: f32 = 65536.0;
 const REFL_GLASS_FAR_T: f32 = 32768.0;
 const WATER_REFL_FAR_T: f32 = 8192.0;
@@ -215,7 +218,7 @@ fn queue_refl_chain(k0: u32, k1: u32, pal: u32, pbase: u32, face_id: u32,
   let o = i * 3u;
   refl_req[o] = vec4<u32>(k0, k1, pal, (REFL_KIND_PACKED << 30u) | pack_w10(w));
   refl_req[o + 1u] = vec4<u32>(pbase, face_id, 0u, px);
-  refl_req[o + 2u] = vec4<u32>(0u);
+  refl_req[o + 2u] = vec4<u32>(0u, 0u, select(1u, 2u, dedupe), 0u);
 }
 
 fn trace_glass(origin_voxel: vec3<f32>, dir_voxel: vec3<f32>, max_t: f32,
@@ -270,10 +273,18 @@ fn trace_glass_water(origin_voxel: vec3<f32>, dir_voxel: vec3<f32>, max_t: f32,
   return GlassOut(inner, tint, vec3<f32>(0.0), dir_in);
 }
 
-fn write_output(coord: vec2<i32>, col: vec3<f32>) {
+fn exposed_color(col: vec3<f32>) -> vec3<f32> {
   let exposure = bitcast<f32>(eye_adapt_ro[0u]);
-  let exposed = col * select(1.0, exposure, exposure > 0.0);
-  textureStore(out_base, coord, vec4<f32>(exposed, 1.0));
+  return col * select(1.0, exposure, exposure > 0.0);
+}
+
+fn write_output(coord: vec2<i32>, col: vec3<f32>) {
+  textureStore(out_base, coord, vec4<f32>(exposed_color(col), 1.0));
+}
+
+fn gbuf_state(coord: vec2<i32>, pre: vec3<f32>, over: vec4<f32>) {
+  textureStore(gbuf_pre, coord, vec4<f32>(pre, 1.0));
+  textureStore(gbuf_over, coord, over);
 }
 
 fn voxel_screen_uv(p_voxel: vec3<f32>, fallback: vec2<f32>) -> vec2<f32> {
@@ -377,7 +388,9 @@ fn refl_seed(voxel: vec3<i32>, face_id: u32, obj_id: i32) -> u32 {
 }
 
 fn refl_env_chain(p_voxel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rseed: u32, m: MaterialParams,
-                  frustum_length: f32, n_off: f32, merge_gi: bool) -> vec3<f32> {
+                  frustum_length: f32, n_off: f32, merge_gi: bool,
+                  first_t: ptr<function, f32>) -> vec3<f32> {
+  *first_t = 0.0;
   let sun_dir = light_u.lights[0].kind_pos_dir.yzw;
   let sun_c = light_u.lights[0].color_intensity.xyz * light_u.lights[0].color_intensity.w;
   let sky = light_u.sky_color.xyz;
@@ -398,11 +411,13 @@ fn refl_env_chain(p_voxel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rseed: u32, m:
     var r_tint = vec3<f32>(1.0);
     let h = world_trace_medium_scene(chain_org, chain_dir, reach, true, false, &r_tint);
     if (!h.hit) {
+      if (lvl == 0u) { *first_t = reach; }
       refl_env = refl_env
                + chain_w * r_tint
                  * select(sky_rgb(), sky_primary(chain_dir, sun_dir, sun_c), tier >= 2u);
       break;
     }
+    if (lvl == 0u) { *first_t = h.t; }
     let hgg = make_grid(u32(h.obj_id) + 1u);
     let hn = voxel_normal_fast(hgg, h.voxel, h.face_id, h.n);
     let hnf = voxel_face_index(hgg, hn, h.obj_id);
@@ -416,11 +431,12 @@ fn refl_env_chain(p_voxel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rseed: u32, m:
     let hv = face_view_dir(chain_org, voxel_center_world(hgg, h.voxel));
     let h_start = h.point + hn * surface_offset(hgg, hn, SHADOW_SURFACE_EPS);
     let hp = voxel_center_world(hgg, h.voxel);
-    var h_vis = vec3<f32>(cloud_sun_shadow(hp, sun_dir));
-
-    if (tier >= 3u && (light_u.g.base_flags & BASE_FLAG_SHADOW) != 0u
-        && dot(hn, sun_dir) > 0.0) {
-      h_vis = h_vis * sun_vis_surface(hgg, h.voxel, hnf, h.obj_id, hn, hp);
+    var h_vis = vec3<f32>(0.0);
+    if (dot(hn, sun_dir) > 0.0) {
+      h_vis = vec3<f32>(cloud_sun_shadow(hp, sun_dir));
+      if (tier >= 3u && (light_u.g.base_flags & BASE_FLAG_SHADOW) != 0u) {
+        h_vis = h_vis * sun_vis_surface(hgg, h.voxel, hnf, h.obj_id, hn, hp);
+      }
     }
     let hf0 = f0_of(hm);
     let h_fade = clamp(1.0 - hm.roughness / PBR_REFL_MAX_ROUGH, 0.0, 1.0);
@@ -559,10 +575,10 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
       }
     } else {
       let ior = material_ior(first.palette_base, first.pal);
-      let g = trace_glass(f_face, -fv, frustum_length, fnn, ior, fv, qpx, glass_q, true,
-                          gi_key0(first.voxel, first.obj_id),
-                          gi_key1(first.voxel, first.face_id, first.obj_id));
       if (glass_q > 0u) {
+        let g = trace_glass(f_face, -fv, frustum_length, fnn, ior, fv, qpx, glass_q, true,
+                            gi_key0(first.voxel, first.obj_id),
+                            gi_key1(first.voxel, first.face_id, first.obj_id));
         best = g.ray;
         *best_out = g.ray;
         through = g.tint;
@@ -826,35 +842,82 @@ fn refl_ray_accum(px: u32, v: vec3<f32>) {
   atomicAdd(&refl_ray[o + 2u], u32(q.z));
 }
 
+struct ReflRayShade {
+  rad: vec3<f32>,
+  t: f32,
+}
+
+fn reflect_surface_radiance(rhit: WorldHit, org: vec3<f32>, tier: u32,
+                            sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+  let rgg = make_grid(u32(rhit.obj_id) + 1u);
+  let r_vc = voxel_center_world(rgg, rhit.voxel);
+  let rn = voxel_normal_fast(rgg, rhit.voxel, rhit.face_id, rhit.n);
+  let rnf = voxel_face_index(rgg, rn, rhit.obj_id);
+  let mr = fetch_material(
+    rhit.palette_base, rhit.pal, rhit.point, rn, rhit.voxel_per_meter, PBR_DEBUG_ASSET);
+  var r_vis = vec3<f32>(0.0);
+  if (dot(rn, sun_dir) > 0.0) {
+    r_vis = vec3<f32>(cloud_sun_shadow(r_vc, sun_dir));
+    if (tier >= 3u && (light_u.g.base_flags & BASE_FLAG_SHADOW) != 0u) {
+      r_vis = r_vis * sun_vis_surface(rgg, rhit.voxel, rnf, rhit.obj_id, rn, r_vc);
+    }
+  }
+  var r_gi = vec3<f32>(0.0);
+  if (tier >= REFL_TIER_GI
+      && (palette_flags(rhit.palette_base, rhit.pal) & FLAGS_TRANSMISSIVE) == 0u) {
+    refl_gi_merge(rhit, rnf, refl_seed(rhit.voxel, rnf, rhit.obj_id));
+    r_gi = refl_hit_gi(rhit.voxel, rnf, rhit.obj_id, rhit.pal, rhit.point);
+  }
+  let rc = brdf_reflected(mr, rn, face_view_dir(org, r_vc),
+                          SurfaceLight(sun_dir, sun_c * r_vis, 1.0, sky * GLASS_REFL_AMBIENT, r_gi))
+    + emissive_radiance(mr, gi_emit_gain());
+  return aerial_perspective(rc, r_vc, view_u.cam_pos_voxel.xyz);
+}
+
+fn reflect_surface_light(rhit: WorldHit, org: vec3<f32>,
+                         sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+  let gg = make_grid(u32(rhit.obj_id) + 1u);
+  let p = voxel_center_world(gg, rhit.voxel);
+  let n = voxel_normal_fast(gg, rhit.voxel, rhit.face_id, rhit.n);
+  let m = fetch_material(
+    rhit.palette_base, rhit.pal, rhit.point, n, rhit.voxel_per_meter, PBR_DEBUG_ASSET);
+  return brdf_reflected(m, n, face_view_dir(org, p),
+                        SurfaceLight(sun_dir, sun_c, 1.0,
+                                     sky * GLASS_REFL_AMBIENT, vec3<f32>(0.0)))
+    + emissive_radiance(m, gi_emit_gain());
+}
+
 fn refl_shade_ray(org: vec3<f32>, dir: vec3<f32>, tier: u32, far_t: f32,
-                  sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+                  sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>) -> ReflRayShade {
   let g0w = make_grid(0u);
   let rhit = world_raycast(g0w, org, dir, far_t, world_cfg_reflect(0.0, 3u));
   var rc = select(sky_rgb(), sky_primary(dir, sun_dir, sun_c), tier >= 2u);
+  var t = far_t;
   if (rhit.hit) {
+    t = rhit.t;
     let rgg = make_grid(u32(rhit.obj_id) + 1u);
-    let r_vc = voxel_center_world(rgg, rhit.voxel);
     let rn = voxel_normal_fast(rgg, rhit.voxel, rhit.face_id, rhit.n);
-    let rnf = voxel_face_index(rgg, rn, rhit.obj_id);
-    let mr = fetch_material(
-      rhit.palette_base, rhit.pal, rhit.point, rn, rhit.voxel_per_meter, PBR_DEBUG_ASSET);
-    var r_vis = vec3<f32>(cloud_sun_shadow(r_vc, sun_dir));
-    if (tier >= 3u && (light_u.g.base_flags & BASE_FLAG_SHADOW) != 0u
-        && dot(rn, sun_dir) > 0.0) {
-      r_vis = r_vis * sun_vis_surface(rgg, rhit.voxel, rnf, rhit.obj_id, rn, r_vc);
+    let mr = fetch_material(rhit.palette_base, rhit.pal, rhit.point, rn,
+                            rhit.voxel_per_meter, PBR_DEBUG_ASSET);
+    rc = reflect_surface_radiance(rhit, org, tier, sun_dir, sun_c, sky);
+    let transmissive =
+      (palette_flags(rhit.palette_base, rhit.pal) & FLAGS_TRANSMISSIVE) != 0u;
+    if (!transmissive && tier >= 1u && mr.roughness <= 0.45) {
+      let f0 = f0_of(mr);
+      let r_vc = voxel_center_world(rgg, rhit.voxel);
+      let cosv = clamp(dot(normalize(org - r_vc), rn), 0.0, 1.0);
+      let wgt = fresnel_schlick(f0, cosv);
+      let dir2 = reflect(dir, rn);
+      let org2 = rhit.point + rn * 0.01;
+      let h2 = world_raycast(g0w, org2, dir2, far_t, world_cfg_reflect(0.0, 3u));
+      var rad2 = select(sky_rgb(), sky_primary(dir2, sun_dir, sun_c), tier >= 2u);
+      if (h2.hit) {
+        rad2 = reflect_surface_light(h2, org2, sun_dir, sun_c, sky);
+      }
+      rc = rc + wgt * rad2;
     }
-    var r_gi = vec3<f32>(0.0);
-    if (tier >= REFL_TIER_GI
-        && (palette_flags(rhit.palette_base, rhit.pal) & FLAGS_TRANSMISSIVE) == 0u) {
-      refl_gi_merge(rhit, rnf, refl_seed(rhit.voxel, rnf, rhit.obj_id));
-      r_gi = refl_hit_gi(rhit.voxel, rnf, rhit.obj_id, rhit.pal, rhit.point);
-    }
-    rc = brdf_reflected(mr, rn, face_view_dir(org, r_vc),
-                        SurfaceLight(sun_dir, sun_c * r_vis, 1.0, sky * GLASS_REFL_AMBIENT, r_gi))
-      + emissive_radiance(mr, gi_emit_gain());
-    rc = aerial_perspective(rc, r_vc, view_u.cam_pos_voxel.xyz);
   }
-  return rc;
+  return ReflRayShade(rc, t);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -862,6 +925,10 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
             @builtin(num_workgroups) nwg: vec3<u32>) {
   let count = min(atomicLoad(&refl_meta[0]), refl_cfg.x);
   let stride = nwg.x * 64u;
+  let sun_dir = light_u.lights[0].kind_pos_dir.yzw;
+  let sun_c = light_u.lights[0].color_intensity.xyz * light_u.lights[0].color_intensity.w;
+  let sky = light_u.sky_color.xyz;
+  let tier = light_u.g.refl_tier;
   var i = gid.x;
   loop {
     if (i >= count) { break; }
@@ -871,10 +938,6 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
     let px = b.w;
     let kind = (a.w >> 30u) & 3u;
     let w = unpack_w10(a.w & 0x3FFFFFFFu);
-    let sun_dir = light_u.lights[0].kind_pos_dir.yzw;
-    let sun_c = light_u.lights[0].color_intensity.xyz * light_u.lights[0].color_intensity.w;
-    let sky = light_u.sky_color.xyz;
-    let tier = light_u.g.refl_tier;
     var rad = vec3<f32>(0.0);
     let is_ray = kind == REFL_KIND_RAY || kind == REFL_KIND_WATER;
     if (is_ray) {
@@ -882,7 +945,11 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
       let dir = normalize(vec3<f32>(bitcast<f32>(b.x), bitcast<f32>(b.y), bitcast<f32>(b.z)));
       let ray_tier = select(tier, min(tier, 3u), kind == REFL_KIND_WATER);
       let far_t = select(REFL_GLASS_FAR_T, WATER_REFL_FAR_T, kind == REFL_KIND_WATER);
-      rad = refl_shade_ray(org, dir, ray_tier, far_t, sun_dir, sun_c, sky);
+      let rs = refl_shade_ray(org, dir, ray_tier, far_t, sun_dir, sun_c, sky);
+      rad = rs.rad;
+      let sz = textureDimensions(refl_spec_hit);
+      let c = vec2<i32>(i32(px % sz.x), i32(px / sz.x));
+      textureStore(refl_spec_hit, c, vec4<f32>(rs.t, 0.0, 0.0, 0.0));
     } else {
       let k0 = a.x;
       let k1 = a.y;
@@ -897,8 +964,14 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
       let hv = face_view_dir(view_u.cam_pos_voxel.xyz, p_voxel);
       let rseed = refl_seed(voxel, face_id, obj_id);
       let merge_gi = tier >= REFL_TIER_GI && gi_enabled();
+      var ft: f32 = 0.0;
       rad = refl_env_chain(p_voxel, hn, hv, rseed, hm,
-                           REFL_FAR_T, surface_offset(gg, hn, SHADOW_SURFACE_EPS), merge_gi);
+                           REFL_FAR_T, surface_offset(gg, hn, SHADOW_SURFACE_EPS), merge_gi, &ft);
+      if (aux.z == 2u) {
+        let szp = textureDimensions(refl_spec_hit);
+        textureStore(refl_spec_hit, vec2<i32>(i32(px % szp.x), i32(px / szp.x)),
+                     vec4<f32>(ft, 0.0, 0.0, 0.0));
+      }
     }
     if (is_ray && aux.z == 1u) { refl_ray_accum(px, w * rad); } else { refl_accum(px, w * rad); }
     i = i + stride;
@@ -1070,13 +1143,79 @@ fn dda_visible(@builtin(global_invocation_id) gid: vec3<u32>,
     vis_pack(first.hit, first.pal)));
 }
 
+@group(0) @binding(40) var rt_tlas: acceleration_structure;
+@group(0) @binding(41) var gbuf_albedo: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(42) var gbuf_spec: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(43) var gbuf_nrm: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(44) var gbuf_pre: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(45) var gbuf_over: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(46) var gbuf_spec_hit: texture_storage_2d<r32float, write>;
+
+fn gbuf_store(coord: vec2<i32>, albedo: vec3<f32>, n: vec3<f32>, rough: f32) {
+  textureStore(gbuf_albedo, coord, vec4<f32>(albedo, 1.0));
+  textureStore(gbuf_spec, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+  textureStore(gbuf_nrm, coord, vec4<f32>(n * 0.5 + vec3<f32>(0.5), rough));
+  textureStore(gbuf_spec_hit, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn rt_visible(@builtin(global_invocation_id) gid: vec3<u32>,
+              @builtin(local_invocation_index) lid: u32) {
+  if (lid == 0u) {
+    cam_pal_wg = camera_solid_pal(view_u.cam_pos_voxel.xyz);
+  }
+  workgroupBarrier();
+  let size = textureDimensions(dda_vis);
+  if (gid.x >= size.x || gid.y >= size.y) { return; }
+  let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+  if (cam_pal_wg != 0u) {
+    vis_store_cam(coord, cam_pal_wg);
+    return;
+  }
+  let diff_world = split_ray(gid, size);
+  let frustum_length = length(diff_world);
+  let dir_voxel = normalize(diff_world);
+  let origin_voxel = view_u.cam_pos_voxel.xyz;
+  var rq: ray_query;
+  rayQueryInitialize(&rq, rt_tlas, RayDesc(0u, 0xFFu, 0.0, frustum_length, origin_voxel, dir_voxel));
+  while (rayQueryProceed(&rq)) {}
+  let inter = rayQueryGetCommittedIntersection(&rq);
+  var t0 = 0.0;
+  if (inter.kind != RAY_QUERY_INTERSECTION_NONE) {
+    t0 = max(inter.t - 0.05, 0.0);
+  }
+  let start = origin_voxel + dir_voxel * t0;
+  var first = world_raycast(make_grid(0u), start, dir_voxel, frustum_length - t0,
+                            world_cfg_primary(0.0, 3u));
+  if (!first.hit) {
+    textureStore(dda_nrm, coord, vec4<f32>(0.0));
+    textureStore(dda_vis, coord, vec4<u32>(0u, gi_key0(vec3<i32>(0), 0),
+      gi_key1(vec3<i32>(0), 0u, 0), vis_pack(false, 0u)));
+    return;
+  }
+  first.t = first.t + t0;
+  first.point = origin_voxel + dir_voxel * first.t;
+  var n = vec3<f32>(0.0);
+  if ((light_u.g.base_flags & BASE_FLAG_IMPLICIT_NORMAL) != 0u) {
+    n = voxel_normal_fast(make_grid(u32(first.obj_id) + 1u), first.voxel, first.face_id, first.n);
+    if ((palette_flags(first.palette_base, first.pal) & FLAGS_TRANSMISSIVE) != 0u) {
+      n = first.n;
+    }
+  }
+  textureStore(dda_nrm, coord, vec4<f32>(n, 0.0));
+  textureStore(dda_vis, coord, vec4<u32>(
+    bitcast<u32>(first.t),
+    gi_key0(first.voxel, first.obj_id),
+    gi_key1(first.voxel, first.face_id, first.obj_id),
+    vis_pack(true, first.pal)));
+}
 @compute @workgroup_size(8, 8, 1)
 fn sun_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (light_u.g.count == 0u) { return; }
   if ((light_u.g.base_flags & (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW))
       != (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW)) { return; }
   let size = textureDimensions(dda_vis);
-  let div = SUN_DIV;
+  let div = select(SUN_DIV, SUN_DIV * 2u, gi_u.flags.w > 0.5);
   let ssz = (size + vec2<u32>(div - 1u)) / vec2<u32>(div);
   if (gid.x >= ssz.x || gid.y >= ssz.y) { return; }
   let px = vec2<u32>(gid.x, gid.y) * div + gi_jitter(gi_u.seq.x, div);
@@ -1134,7 +1273,6 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
     voxel = voxel_at_point(g, point - face_normal_world(g, face_id) * (0.5 * g.scale));
   }
   let p_center = voxel_center_world(g, voxel);
-  let cloud_shadow = cloud_sun_shadow(p_center, sun_dir);
   if ((palette_flags(g.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
     if ((palette_flags(g.palette_base, pal) & FLAGS_FLUID) != 0u) {
       shadow_store(coord, vec3<f32>(1.0));
@@ -1150,12 +1288,16 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         vis = sun_transmittance(p + n * off, sun_dir, voxel, obj_id);
       }
     }
-    shadow_store(coord, vis * cloud_shadow);
+    if (dot(vis, vec3<f32>(1.0)) > 0.0) {
+      shadow_store(coord, vis * cloud_sun_shadow(p_center, sun_dir));
+    } else {
+      shadow_store(coord, vec3<f32>(0.0));
+    }
     glass_push(u32(coord.y) * size.x + u32(coord.x));
     return;
   }
   if (!shadow_on) {
-    shadow_store(coord, vec3<f32>(cloud_shadow));
+    shadow_store(coord, vec3<f32>(cloud_sun_shadow(p_center, sun_dir)));
     return;
   }
   let n = textureLoad(dda_nrm, coord).xyz;
@@ -1164,7 +1306,91 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let nf = voxel_face_index(g, n, obj_id);
-  shadow_store(coord, sun_vis_surface(g, voxel, nf, obj_id, n, p_center) * cloud_shadow);
+  shadow_store(coord,
+               sun_vis_surface(g, voxel, nf, obj_id, n, p_center)
+               * cloud_sun_shadow(p_center, sun_dir));
+}
+
+fn rt_sun_vis(p: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, off: f32) -> f32 {
+  var origin = p + n * off;
+  let seg = 256.0;
+  var rq: ray_query;
+  for (var i = 0u; i < 8u; i = i + 1u) {
+    rayQueryInitialize(&rq, rt_tlas, RayDesc(0u, 0xFFu, 0.01, 1e9, origin, sun_dir));
+    while (rayQueryProceed(&rq)) {}
+    let inter = rayQueryGetCommittedIntersection(&rq);
+    if (inter.kind == RAY_QUERY_INTERSECTION_NONE) { return 1.0; }
+    let start = origin + sun_dir * (inter.t + 0.02);
+    let h = world_raycast(make_grid(0u), start, sun_dir, seg, world_cfg_primary(0.0, 3u));
+    if (h.hit) { return 0.0; }
+    origin = start + sun_dir * (seg - 0.02);
+  }
+  return 1.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn rt_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let size = textureDimensions(dda_shadow_tex);
+  if (gid.x >= size.x || gid.y >= size.y) { return; }
+  let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+  let raw = textureLoad(dda_vis, coord);
+  let pal = vis_pal(raw);
+  let hit = (raw.w & 1u) != 0u;
+  let flags = light_u.g.base_flags;
+  let normals_on = (flags & BASE_FLAG_IMPLICIT_NORMAL) != 0u;
+  let shadow_on = normals_on && (flags & BASE_FLAG_SHADOW) != 0u;
+  if (raw.x == VIS_CAM || !hit || pal == 0u) {
+    shadow_store(coord, vec3<f32>(1.0));
+    return;
+  }
+  let obj_id = i32((raw.z >> 19u) & 0x1FFFu) - 1;
+  let g = make_grid(u32(obj_id + 1));
+  let sun_dir = light_u.lights[0].kind_pos_dir.yzw;
+  let face_id = ((raw.z ^ gi_pose_salt(obj_id)) >> 16u) & 7u;
+  var voxel = gi_unkey_voxel(raw.y, raw.z, obj_id);
+  if (obj_id >= 0) {
+    let diff = split_ray(vec3<u32>(u32(coord.x), u32(coord.y), 0u), size);
+    let dir = normalize(diff);
+    let point = view_u.cam_pos_voxel.xyz + dir * bitcast<f32>(raw.x);
+    voxel = voxel_at_point(g, point - face_normal_world(g, face_id) * (0.5 * g.scale));
+  }
+  let p_center = voxel_center_world(g, voxel);
+  if ((palette_flags(g.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
+    if ((palette_flags(g.palette_base, pal) & FLAGS_FLUID) != 0u) {
+      shadow_store(coord, vec3<f32>(1.0));
+      glass_push(u32(coord.y) * size.x + u32(coord.x));
+      return;
+    }
+    var vis = vec3<f32>(0.0);
+    if (normals_on) {
+      let n = textureLoad(dda_nrm, coord).xyz;
+      if (dot(n, sun_dir) > 0.0) {
+        let p = voxel_center_world(g, voxel);
+        let off = surface_offset(g, n, SHADOW_SURFACE_EPS);
+        vis = sun_transmittance(p + n * off, sun_dir, voxel, obj_id);
+      }
+    }
+    if (dot(vis, vec3<f32>(1.0)) > 0.0) {
+      shadow_store(coord, vis * cloud_sun_shadow(p_center, sun_dir));
+    } else {
+      shadow_store(coord, vec3<f32>(0.0));
+    }
+    glass_push(u32(coord.y) * size.x + u32(coord.x));
+    return;
+  }
+  if (!shadow_on) {
+    shadow_store(coord, vec3<f32>(cloud_sun_shadow(p_center, sun_dir)));
+    return;
+  }
+  let n = textureLoad(dda_nrm, coord).xyz;
+  if (dot(n, sun_dir) <= 0.0) {
+    shadow_store(coord, vec3<f32>(0.0));
+    return;
+  }
+  let off = surface_offset(g, n, SHADOW_SURFACE_EPS);
+  shadow_store(coord,
+               vec3<f32>(rt_sun_vis(p_center, n, sun_dir, off))
+               * cloud_sun_shadow(p_center, sun_dir));
 }
 
 fn shade_split(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, uv: vec2<f32>, qpx: u32,
@@ -1228,7 +1454,10 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dir_voxel = normalize(diff_world);
   if (raw.x == VIS_CAM) {
     dlss_store_inputs(coord, world_miss(), dir_voxel);
-    write_output(coord, palette_rgb_linear(make_grid(0u).palette_base, vis_pal(raw)));
+    gbuf_store(coord, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0);
+    let sky_col = palette_rgb_linear(make_grid(0u).palette_base, vis_pal(raw));
+    write_output(coord, sky_col);
+    gbuf_state(coord, exposed_color(sky_col), vec4<f32>(0.0));
     return;
   }
   let origin_voxel = view_u.cam_pos_voxel.xyz;
@@ -1240,12 +1469,25 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   if (first.hit
       && (palette_flags(first.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
+    gbuf_store(coord, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0);
+    gbuf_state(coord, vec3<f32>(0.0), vec4<f32>(0.0));
     return;
   }
   let sun_dir = light_u.lights[0].kind_pos_dir.yzw;
   let sky = light_u.sky_color.xyz;
   let sun_c = light_u.lights[0].color_intensity.xyz * light_u.lights[0].color_intensity.w;
   let n = textureLoad(dda_nrm, coord).xyz;
+  var g_albedo = vec3<f32>(0.0);
+  var g_rough = 1.0;
+  if (first.hit) {
+    let gg = make_grid(u32(first.obj_id) + 1u);
+    let gm = fetch_material(
+      first.palette_base, first.pal, voxel_center_world(gg, first.voxel), n,
+      gg.voxel_per_meter, PBR_DEBUG_ASSET);
+    g_albedo = gm.albedo;
+    g_rough = gm.roughness;
+  }
+  gbuf_store(coord, g_albedo, n, g_rough);
   let sun_vis = textureLoad(dda_shadow_tex, coord).rgb;
   var col = shade_split(first, origin_voxel, dir_voxel, px, u32(gid.y) * size.x + u32(gid.x),
                         n, sun_dir, sky, sun_c, sun_vis);
@@ -1262,6 +1504,7 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((light_u.g.base_flags & BASE_FLAG_VOL_TINT) != 0u) { col = vol_tint_color(first); }
   dlss_store_inputs(coord, first, dir_voxel);
   write_output(coord, col);
+  gbuf_state(coord, exposed_color(col), vec4<f32>(0.0));
   if (gi_enabled() && gi_u.params.y > 0.0) { dda_hit_record(gid, size, first, origin_voxel); }
 }
 
@@ -1305,6 +1548,8 @@ fn dda_glass(@builtin(global_invocation_id) gid: vec3<u32>,
     if ((light_u.g.base_flags & BASE_FLAG_VOL_TINT) != 0u) { col = vol_tint_color(first); }
     dlss_store_inputs(coord, first, dir_voxel);
     write_output(coord, col);
+    let glass_exposed = exposed_color(col);
+    gbuf_state(coord, glass_exposed, vec4<f32>(glass_exposed, 1.0));
     if (gi_enabled() && gi_u.params.y > 0.0) {
       if (fluid || ((light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u) < 2u) {
         dda_hit_record(pgid, size, best, origin_voxel);
@@ -1321,7 +1566,6 @@ fn gi_light_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
   lt_sweep_slot(gid.x);
 }
 
-const RES_SPATIAL_TAPS: u32 = 0u;
 
 @compute @workgroup_size(16, 16, 1)
 fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1332,7 +1576,7 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   let coord = vec2<i32>(i32(gid.x), i32(gid.y));
   let raw = textureLoad(dda_hit, coord);
   if ((raw.w & 1u) == 0u || ((raw.w >> 24u) != (gi_u.seq.x & 0xFFu))) {
-    res_store_tmp(idx, res_none());
+    res_store_next(idx, res_none());
     return;
   }
   let px = gi_record_pixel(vec2<u32>(gid.x, gid.y));
@@ -1347,16 +1591,16 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   let seed = gi_mix(u32(px.x) * 0x9E3779B1u
                     + gi_mix(u32(px.y) * 0x85EBCA77u + gi_u.seq.x * 0x27D4EB2Fu));
   var h = dda_hit_unpack(raw, view_u.cam_pos_voxel.xyz, dir);
-  if (!h.hit) { res_store_tmp(idx, res_none()); return; }
+  if (!h.hit) { res_store_next(idx, res_none()); return; }
   if ((palette_flags(h.palette_base, h.pal) & FLAGS_TRANSMISSIVE) != 0u) {
     let hm = fetch_material(h.palette_base, h.pal, h.point,
                             face_normal_world(make_grid(u32(h.obj_id) + 1u), h.face_id),
                             h.voxel_per_meter, PBR_DEBUG_ASSET);
-    if (hm.roughness < 0.1) { res_store_tmp(idx, res_none()); return; }
+    if (hm.roughness < 0.1) { res_store_next(idx, res_none()); return; }
     var tint = vec3<f32>(1.0);
     let bh = world_trace_medium_scene(view_u.cam_pos_voxel.xyz, dir,
                                       length(fw - nw), false, false, &tint);
-    if (!bh.hit) { res_store_tmp(idx, res_none()); return; }
+    if (!bh.hit) { res_store_next(idx, res_none()); return; }
     h = bh;
   }
   let g = make_grid(u32(h.obj_id) + 1u);
@@ -1394,12 +1638,12 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     r = res_add_pick(r, pick, pick_vis, gi_rand2(gi_mix(ps + 0x517CC1B7u)).x);
   }
   r = res_finish(r);
-  res_store_tmp(idx, r);
+  res_store_next(idx, r);
 }
 
 @compute @workgroup_size(16, 16, 1)
 fn gi_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
+  if (!gi_enabled() || gi_u.params.y <= 0.0 || RES_SPATIAL_TAPS == 0u) { return; }
   let size = textureDimensions(dda_hit);
   if (gid.x >= size.x || gid.y >= size.y) { return; }
   let idx = gid.y * size.x + gid.x;
@@ -1486,10 +1730,26 @@ fn gi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64, 1, 1)
-fn gi_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let s = gid.x;
-  if (s >= arrayLength(&irc) / IRC_WORDS) { return; }
-  irc_resolve_slot(s);
+fn gi_resolve(@builtin(global_invocation_id) gid: vec3<u32>,
+              @builtin(num_workgroups) nwg: vec3<u32>) {
+  if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
+  let count = min(atomicLoad(&irc_dirty[0]), arrayLength(&irc_dirty) - 1u);
+  let stride = nwg.x * 64u;
+  var i = gid.x;
+  while (i < count) {
+    let slot = atomicLoad(&irc_dirty[1u + i]);
+    if (slot < irc_slot_count()) { irc_resolve_slot(slot); }
+    i = i + stride;
+  }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn gi_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (!gi_enabled() || gi_u.params.y <= 0.0) { return; }
+  let frame = gi_u.seq.x;
+  let s = (gid.x << 4u) | (frame & 15u);
+  if (s >= irc_slot_count()) { return; }
+  irc_sweep_slot(s);
 }
 
 fn agx_contrast(x: vec3<f32>) -> vec3<f32> {

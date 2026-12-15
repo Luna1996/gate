@@ -12,6 +12,7 @@ dlss = ["dep:dlss_wgpu", "dep:ash", "bevy/raw_vulkan_init"]
 bevy = { workspace = true, features = ["jpeg"] }
 dlss_wgpu = { version = "=6.0.1", optional = true }
 ash = { version = "0.38", optional = true, default-features = false }
+bytemuck = "1"
 glam = { workspace = true }
 gate-voxel = { workspace = true }
 rayon = { workspace = true }
