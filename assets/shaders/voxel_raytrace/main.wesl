@@ -1,15 +1,15 @@
 import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, refl_ray, refl_spec_hit, out_base_tex, BASE_FLAG_IMPLICIT_NORMAL, BASE_FLAG_SHADOW, BASE_FLAG_SOFT_SHADOW, BASE_FLAG_VOL_TINT, BEAM_BACKOFF, BEAM_DIV, beam_depth, cloud_tex_scene, dda_hit, dda_vis, dda_nrm, dda_shadow_tex, dlss_depth_tex, dlss_mvec_tex, gi_merge_req, glass_req, glass_meta, eye_adapt, eye_adapt_ro, fog_tex, gi_stats, gi_u, irc, irc_dirty, light_samp, light_u, lod_diag, out_base, out_tex, out_tex_src, post_dst, post_final, post_samp, post_src0, post_src1, post_u, view_u, water_u};
-import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, dither3, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
+import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, dither3, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, hash_u32, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
 import package::gi::common::{gi_ambient_fallback, gi_div, gi_emit_gain, gi_enabled, gi_jitter, gi_key0, gi_key1, gi_key_ok, gi_mix, gi_pose_salt, gi_rand2, gi_record_pixel, gi_sample_base, gi_sample_boost, gi_unkey_voxel};
 import package::gi::consts::{GI_LUMA, GI_NEE_STATIC, GI_PI, GI_SAMPLE_CLAMP, GI_SKY_AMBIENT, GI_SPP_MAX, GI_STAT_RAYS, GI_STAT_RES_SPATIAL, GI_STAT_RES_TEMPORAL, IRC_WORDS, SHADOW_SURFACE_EPS, SUN_DIV};
-import package::gi::irc::{irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
+import package::gi::irc::{IrcAddr, IrcHit, irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
 import package::gi::light::{lt_hit_weight, lt_nee, lt_pick, lt_register, lt_sweep_slot};
 import package::gi::ray::{gi_accumulate, gi_leaf_indirect, gi_origin, gi_surface};
 import package::gi::sun::{sun_gather_cell};
 import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin, res_direct, res_finish, res_load_cur, res_load_prev, res_load_tmp, res_none, res_store_cur, res_store_next, res_store_tmp, RES_SPATIAL_TAPS};
 import package::brickmap::{Grid, sample_brickmap};
-import package::trace::{LOD_DIAG, diag_sampled, make_grid, medium_of};
-import package::volumetric::{cloud_render, cloud_sun_shadow, godray_pass_blur_a, godray_pass_blur_b, godray_pass_mask, godray_sample_bilinear, sky_ambient, sky_primary, sky_scatter};
+import package::trace::{LOD_DIAG, diag_sampled, grid_is_far, make_grid, medium_of};
+import package::volumetric::{cloud_reflect, cloud_render, cloud_sun_shadow, godray_pass_blur_a, godray_pass_blur_b, godray_pass_mask, godray_sample_bilinear, sky_ambient, sky_base, sky_diffuse, sky_primary, sky_scatter};
 import package::world::{voxel_normal_fast, WorldHit, camera_solid_pal, face_normal_world, surface_offset, vol_tint_color, voxel_at_point, voxel_center_world, voxel_normal, world_cfg_full, world_cfg_primary, world_cfg_reflect, world_miss, world_raycast, world_trace_glass_grid, world_trace_glass_path, world_trace_medium_scene};
 
 enable wgpu_ray_query;
@@ -58,7 +58,7 @@ const GLASS_GI_FAR1: f32 = 2600.0;
 const GLASS_EXIT_BEND: bool = true;
 const GLASS_QUALITY_SHIFT: u32 = 3u;
 const GLASS_REFL_MIN: f32 = 0.02;
-const WATER_REFL_MIN: f32 = 0.06;
+const WATER_REFL_MIN: f32 = 0.04;
 const GLASS_REFL_WEIGHT_MIN: f32 = 0.015;
 const GLASS_REFL_AMBIENT: f32 = 0.15;
 const PBR_REFLECTION_ENABLED: u32 = 1u;
@@ -123,17 +123,17 @@ const REFL_NO_PX: u32 = 0xFFFFFFFFu;
 const REFL_FIRST_NONE: u32 = 0xFFFFFFFFu;
 const REFL_FIRST_WORDS: u32 = 4u;
 
-fn refl_first_claim(k0: u32, k1: u32, px: u32) -> bool {
+fn refl_first_claim(k0: u32, k1: u32, px: u32) -> u32 {
   let n = arrayLength(&refl_first) / REFL_FIRST_WORDS;
-  if (n == 0u) { return true; }
+  if (n == 0u) { return 1u; }
   let mask = n - 1u;
   var s = gi_mix(k0 + gi_mix(k1 * 0x9E3779B1u)) & mask;
-  for (var i = 0u; i < 8u; i = i + 1u) {
+  for (var i = 0u; i < 16u; i = i + 1u) {
     let b = s * REFL_FIRST_WORDS;
     let st = atomicLoad(&refl_first[b + 3u]);
     if (st != 0u) {
       if (atomicLoad(&refl_first[b]) == k0 && atomicLoad(&refl_first[b + 1u]) == k1) {
-        return false;
+        return 2u;
       }
       s = (s + 1u) & mask;
       continue;
@@ -143,14 +143,14 @@ fn refl_first_claim(k0: u32, k1: u32, px: u32) -> bool {
       atomicStore(&refl_first[b + 1u], k1);
       atomicStore(&refl_first[b + 2u], px);
       atomicStore(&refl_first[b + 3u], 2u);
-      return true;
+      return 1u;
     }
     if (atomicLoad(&refl_first[b]) == k0 && atomicLoad(&refl_first[b + 1u]) == k1) {
-      return false;
+      return 2u;
     }
     s = (s + 1u) & mask;
   }
-  return true;
+  return 0u;
 }
 
 fn refl_first_lookup(k0: u32, k1: u32) -> u32 {
@@ -158,7 +158,7 @@ fn refl_first_lookup(k0: u32, k1: u32) -> u32 {
   if (n == 0u) { return REFL_FIRST_NONE; }
   let mask = n - 1u;
   var s = gi_mix(k0 + gi_mix(k1 * 0x9E3779B1u)) & mask;
-  for (var i = 0u; i < 8u; i = i + 1u) {
+  for (var i = 0u; i < 16u; i = i + 1u) {
     let b = s * REFL_FIRST_WORDS;
     if (atomicLoad(&refl_first[b + 3u]) == 0u) { return REFL_FIRST_NONE; }
     if (atomicLoad(&refl_first[b]) == k0 && atomicLoad(&refl_first[b + 1u]) == k1) {
@@ -171,7 +171,9 @@ fn refl_first_lookup(k0: u32, k1: u32) -> u32 {
 
 const REFL_FAR_T: f32 = 65536.0;
 const REFL_GLASS_FAR_T: f32 = 32768.0;
-const WATER_REFL_FAR_T: f32 = 8192.0;
+const WATER_REFL_FAR_T: f32 = 2048.0;
+const WATER_REFL_SAMPLES: u32 = 1u;
+const WATER_REFL_CONE: f32 = 0.16;
 const SEABED_SUN_CAP: bool = true;
 const REFL_KIND_PACKED: u32 = 1u;
 const REFL_KIND_RAY: u32 = 0u;
@@ -186,33 +188,44 @@ fn unpack_w10(v: u32) -> vec3<f32> {
   return vec3<f32>(f32(v & 1023u), f32((v >> 10u) & 1023u), f32((v >> 20u) & 1023u)) * (1.0 / 1023.0);
 }
 
-fn refl_tile_key(voxel: vec3<i32>, face_id: u32, obj_id: i32, center: vec3<f32>) -> vec2<u32> {
-  let d = length(center - view_u.cam_pos_voxel.xyz);
-  let fp = d * view_u.lod.x;
-  let lvl = u32(clamp(floor(log2(max(fp, 1.0))), 0.0, 4.0));
-  let s = f32(1u << lvl);
-  let q = vec3<i32>(floor(vec3<f32>(voxel) / s) * s);
-  return vec2<u32>(gi_key0(q, obj_id), gi_key1(q, face_id, obj_id));
-}
-
 fn queue_refl_ray(org: vec3<f32>, dir: vec3<f32>, w: vec3<f32>, px: u32, k0: u32, k1: u32,
-                  water: bool) {
-  if (px == REFL_NO_PX) { return; }
-  if (!refl_first_claim(k0, k1, px)) { return; }
+                  water: bool) -> u32 {
+  if (px == REFL_NO_PX) { return 0u; }
+  let st = refl_first_claim(k0, k1, px);
+  if (st != 1u) { return select(0u, 2u, st == 2u); }
+  if (water) {
+    let base = atomicAdd(&refl_meta[0], WATER_REFL_SAMPLES);
+    if (base + WATER_REFL_SAMPLES > refl_cfg.x) { return 0u; }
+    let sw = w * (1.0 / f32(WATER_REFL_SAMPLES));
+    for (var s = 0u; s < WATER_REFL_SAMPLES; s = s + 1u) {
+      let u = select(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(fract(0.5 + f32(s) * 0.61803399), fract(0.5 + f32(s) * 0.75487767)),
+        s != 0u);
+      let d = refl_cone_dir(dir, u, WATER_REFL_CONE);
+      let o = (base + s) * 3u;
+      refl_req[o] = vec4<u32>(bitcast<u32>(org.x), bitcast<u32>(org.y), bitcast<u32>(org.z),
+                              (REFL_KIND_WATER << 30u) | pack_w10(sw));
+      refl_req[o + 1u] = vec4<u32>(bitcast<u32>(d.x), bitcast<u32>(d.y), bitcast<u32>(d.z), px);
+      refl_req[o + 2u] = vec4<u32>(k0, k1, 1u, 0u);
+    }
+    return 1u;
+  }
   let i = atomicAdd(&refl_meta[0], 1u);
-  if (i >= refl_cfg.x) { return; }
+  if (i >= refl_cfg.x) { return 0u; }
   let o = i * 3u;
   let kind = select(REFL_KIND_RAY, REFL_KIND_WATER, water);
   refl_req[o] = vec4<u32>(bitcast<u32>(org.x), bitcast<u32>(org.y), bitcast<u32>(org.z),
                           (kind << 30u) | pack_w10(w));
   refl_req[o + 1u] = vec4<u32>(bitcast<u32>(dir.x), bitcast<u32>(dir.y), bitcast<u32>(dir.z), px);
   refl_req[o + 2u] = vec4<u32>(k0, k1, 1u, 0u);
+  return 1u;
 }
 
 fn queue_refl_chain(k0: u32, k1: u32, pal: u32, pbase: u32, face_id: u32,
                      w: vec3<f32>, px: u32, dedupe: bool) {
   if (px == REFL_NO_PX || k0 == 0u || k1 == 0u) { return; }
-  if (dedupe && !refl_first_claim(k0, k1, px)) { return; }
+  if (dedupe && refl_first_claim(k0, k1, px) != 1u) { return; }
   let i = atomicAdd(&refl_meta[0], 1u);
   if (i >= refl_cfg.x) { return; }
   let o = i * 3u;
@@ -470,22 +483,97 @@ fn refl_env_chain(p_voxel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rseed: u32, m:
 
 const WATER_PROBE_T: f32 = 1024.0;
 
-fn water_tilt(v: vec3<f32>, t: f32, s: f32, a: f32) -> vec2<f32> {
-  let p = v.xz * s;
-  let wind = vec2<f32>(
-    sin(p.x * 0.019 + p.y * 0.011 + t * 0.05),
-    cos(p.y * 0.017 - p.x * 0.013 + t * 0.04),
-  );
-  let warp = vec2<f32>(
-    sin(p.y * 0.31 + wind.x * 2.3 + t * 0.6) + sin(p.x * 0.17 - wind.y * 1.4 - t * 0.3),
-    sin(p.x * 0.27 + wind.y * 2.0 - t * 0.5) + sin(p.y * 0.23 + wind.x * 1.2 + t * 0.4),
-  );
-  let w1 = sin(p.x + warp.x * 1.7 + t * 1.3);
-  let w2 = sin(p.y * 1.27 + warp.y * 1.5 - t * 0.9);
-  let w3 = sin((p.x + p.y) * 0.73 + warp.x * 0.8 + t * 0.6);
-  let w4 = sin(p.x * 0.37 - p.y * 0.53 + wind.y * 1.1 + t * 0.21);
-  return vec2<f32>(w1 + w2 * 0.55 + w3 * 0.35 + w4 * 0.45,
-                   w2 + w1 * 0.45 - w3 * 0.25 + w4 * 0.4) * a;
+const WATER_TIME_SCALE: f32 = 0.45;
+const WATER_FRES_MAX: f32 = 0.92;
+const WATER_ENV_GAIN: f32 = 0.80;
+const WATER_GLINT_GAIN: f32 = 0.22;
+
+const WATER_WAVES: u32 = 20u;
+
+const WATER_WAVE_A: array<vec4<f32>, 20u> = array<vec4<f32>, 20u>(
+  vec4<f32>(0.92050, 0.39073, 0.01047, 0.03315),
+  vec4<f32>(-0.94269, 0.33368, 0.01615, 0.04077),
+  vec4<f32>(0.46972, -0.88282, 0.02490, 0.04346),
+  vec4<f32>(0.24997, 0.96825, 0.03840, 0.04510),
+  vec4<f32>(-0.83837, -0.54511, 0.05922, 0.04478),
+  vec4<f32>(0.98640, -0.16436, 0.09132, 0.04529),
+  vec4<f32>(-0.61632, 0.78749, 0.14082, 0.05082),
+  vec4<f32>(-0.07748, -0.99699, 0.21716, 0.04613),
+  vec4<f32>(0.73059, 0.68281, 0.33488, 0.05399),
+  vec4<f32>(-0.99995, -0.00998, 0.51641, 0.05320),
+  vec4<f32>(0.74408, -0.66809, 0.79634, 0.05943),
+  vec4<f32>(-0.09737, 0.99525, 1.22802, 0.05759),
+  vec4<f32>(-0.60048, -0.79964, 1.89370, 0.04645),
+  vec4<f32>(0.98292, 0.18402, 2.92024, 0.04901),
+  vec4<f32>(-0.84908, 0.52826, 4.50324, 0.04702),
+  vec4<f32>(0.26926, -0.96307, 6.94436, 0.05417),
+  vec4<f32>(0.45200, 0.89202, 10.70876, 0.05274),
+  vec4<f32>(-0.93584, -0.35243, 16.51376, 0.03472),
+  vec4<f32>(0.92812, -0.37228, 25.46555, 0.04216),
+  vec4<f32>(-0.43290, 0.90144, 39.26991, 0.03777)
+);
+
+const WATER_WAVE_B: array<vec4<f32>, 20u> = array<vec4<f32>, 20u>(
+  vec4<f32>(0.94781, 0.32052, 0.01658, 0.00000),
+  vec4<f32>(0.45513, 0.39802, 0.02038, 0.00000),
+  vec4<f32>(2.29769, 0.49426, 0.02173, 0.00000),
+  vec4<f32>(3.18831, 0.61377, 0.02255, 0.00000),
+  vec4<f32>(2.72468, 0.76219, 0.02239, 0.00000),
+  vec4<f32>(0.56997, 0.94649, 0.02264, 0.00000),
+  vec4<f32>(5.19527, 1.17536, 0.02541, 0.00000),
+  vec4<f32>(1.40265, 1.45956, 0.02307, 0.00000),
+  vec4<f32>(5.95463, 1.81249, 0.02699, 0.00000),
+  vec4<f32>(2.49242, 2.25076, 0.02660, 0.00000),
+  vec4<f32>(0.29269, 2.79501, 0.02971, 0.00000),
+  vec4<f32>(1.81967, 3.47086, 0.02880, 0.00000),
+  vec4<f32>(0.74011, 4.31013, 0.02323, 0.00000),
+  vec4<f32>(5.12787, 5.35234, 0.02451, 0.00000),
+  vec4<f32>(3.65430, 6.64656, 0.02351, 0.00000),
+  vec4<f32>(2.33984, 8.25374, 0.02708, 0.00000),
+  vec4<f32>(0.39451, 10.24953, 0.02637, 0.00000),
+  vec4<f32>(1.29408, 12.72792, 0.01736, 0.00000),
+  vec4<f32>(2.68664, 15.80560, 0.02108, 0.00000),
+  vec4<f32>(3.67919, 19.62748, 0.01888, 0.00000)
+);
+
+struct WaterWave {
+  tilt: vec2<f32>,
+  crest: f32,
+  chop: f32,
+}
+
+fn water_wave(xz: vec2<f32>, t: f32, amp: f32, footprint: f32) -> WaterWave {
+  let tt = t * WATER_TIME_SCALE;
+  let foot = max(footprint, 0.001);
+  let a_scale = amp * 6.0;
+  var g = vec2<f32>(0.0);
+  var h = 0.0;
+  var hv = 0.0;
+  var jac = 0.0;
+  for (var i = 0u; i < WATER_WAVES; i = i + 1u) {
+    let wa = WATER_WAVE_A[i];
+    let wb = WATER_WAVE_B[i];
+    let lambda = 6.2831853 / wa.z;
+    let band = smoothstep(4.0, 8.0, lambda / foot);
+    if (band <= 0.0) { break; }
+    let ph = dot(wa.xy, xz) * wa.z - wb.y * tt + wb.x;
+    let c = cos(ph);
+    g += wa.xy * (wa.w * a_scale * band * c);
+    jac += wb.z * a_scale * band * c;
+    let crest = (wa.w / wa.z) * a_scale * band;
+    h += crest * c;
+    hv += crest * crest * 0.5;
+  }
+  let j = clamp(1.0 - jac, 0.45, 2.0);
+  return WaterWave(g / j, h * inverseSqrt(max(hv, 1.0e-8)), jac);
+}
+
+fn water_env(dir: vec3<f32>, sun_dir: vec3<f32>, sun_c: vec3<f32>) -> vec3<f32> {
+  var d = dir;
+  if (d.y < 0.0) { d = normalize(vec3<f32>(d.x, 0.0005, d.z)); }
+  let cl = cloud_reflect(d, sun_dir, sun_c);
+  let base = sky_base(d) + sky_scatter(d);
+  return (base * (1.0 - cl.a) + cl.rgb) * WATER_ENV_GAIN;
 }
 
 fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frustum_length: f32,
@@ -502,72 +590,103 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
   var through_transmission = false;
   var fluid_hit = false;
   var water_deep = vec3<f32>(0.0);
+  var water_body = 0.0;
+  var water_queued = false;
+  var water_sss = 1.0;
+  var water_spec = vec3<f32>(0.0);
   let glass_q = (light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u;
   if (first.hit && (palette_flags(first.palette_base, first.pal) & FLAGS_TRANSMISSIVE) != 0u) {
     let fg = make_grid(u32(first.obj_id) + 1u);
     let fvx = first.voxel;
     let fp = voxel_center_world(fg, fvx);
     var fnn = n_hint;
+    var water_dir = vec3<f32>(0.0, 1.0, 0.0);
     if (!n_hint_ok) { fnn = voxel_normal_fast(fg, fvx, first.face_id, first.n); }
     let fm = fetch_material(
       first.palette_base, first.pal, fp, fnn, first.voxel_per_meter, PBR_DEBUG_ASSET);
     let f_off = surface_offset(fg, fnn, SHADOW_SURFACE_EPS);
-    let f_face = fp + fnn * f_off;
+    var f_face = fp + fnn * f_off;
     let fv = face_view_dir(origin_voxel, fp);
     let fluid = (palette_flags(first.palette_base, first.pal) & FLAGS_FLUID) != 0u;
     if (fluid) {
-      let fpix = length(fp - origin_voxel) * view_u.lod.x;
-      let vox_main = 16.0 / max(first.voxel_per_meter, 1.0e-4);
-      let fade = clamp(1.0 - fpix * 0.12, 0.0, 1.0)
-               * clamp(1.0 - max(vox_main - 1.0, 0.0) / 32.0, 0.0, 1.0);
-      let small = water_tilt(fp, water_u.params.w, water_u.params.y, water_u.params.x) * fade;
-      let large = water_tilt(fp, water_u.params.w * 0.6, water_u.params.y * 0.15,
-                             water_u.params.x * 0.6) * (1.0 - fade);
-      let tilt = small + large;
+    let world_vpm = max(first.voxel_per_meter, 1.0e-4);
+    let fpix = length(fp - origin_voxel) * view_u.lod.x;
+    let footprint = max(0.5, fpix) / world_vpm;
+      let wave = water_wave(fp.xz / world_vpm, water_u.params.w, water_u.params.x, footprint);
+      let tilt = wave.tilt;
       if (fnn.y > 0.5) {
-        fnn = normalize(vec3<f32>(tilt.x, 1.0, tilt.y));
+        fnn = normalize(vec3<f32>(-tilt.x, 1.0, -tilt.y));
       } else if (fnn.y < -0.5) {
-        fnn = normalize(vec3<f32>(tilt.x, -1.0, tilt.y));
+        fnn = normalize(vec3<f32>(-tilt.x, -1.0, -tilt.y));
       } else {
-        fnn = normalize(fnn + vec3<f32>(tilt.x, 0.0, tilt.y));
+        fnn = normalize(fnn + vec3<f32>(-tilt.x, 0.0, -tilt.y));
       }
       fluid_hit = true;
+      f_face = fp + fnn * f_off;
+      let sun_h = normalize(sun_dir.xz + vec2<f32>(1.0e-5, 0.0));
+      water_sss = clamp(1.0 + 0.36 * wave.crest - 1.2 * dot(tilt, sun_h), 0.38, 1.95);
       let ior = 1.333;
       let f0w = dielectric_f0(ior, 1.0);
-      let fres_w = f0w + (1.0 - f0w) * pow(1.0 - clamp(dot(fv, fnn), 0.0, 1.0), 5.0);
+      let fres_raw = f0w + (1.0 - f0w) * pow(1.0 - clamp(dot(fv, fnn), 0.0, 1.0), 5.0);
+      let fres_w = min(fres_raw, WATER_FRES_MAX);
+      water_dir = reflect(-fv, fnn);
+      if (water_dir.y < 0.02) {
+        water_dir = normalize(vec3<f32>(water_dir.x, 0.02, water_dir.z));
+      }
       if (glass_q > 0u) {
-        if (secondary_on() && light_u.g.refl_tier > 0u
+        let sun_vis = select(vec3<f32>(1.0), f_shadow.vis, f_shadow.ok);
+        let glint_exp = mix(220.0, 36.0, smoothstep(0.0, 0.45, footprint));
+        let sun_m = max(dot(water_dir, sun_dir), 0.0);
+        let foam = smoothstep(0.14, 0.28, length(tilt)) * smoothstep(0.35, 1.10, wave.crest);
+        let foam_col = sky_base(vec3<f32>(0.0, 1.0, 0.0)) * 0.35 + sun_c * sun_vis * 0.22;
+        water_spec = sun_c * sun_vis * fres_raw * pow(sun_m, glint_exp) * WATER_GLINT_GAIN
+                     + foam_col * (foam * 0.45);
+        if (secondary_on() && light_u.g.refl_tier > 0u && footprint < 0.5
             && fres_w > WATER_REFL_MIN
             && dot(vec3<f32>(fres_w), GI_LUMA) > GLASS_REFL_WEIGHT_MIN) {
-          let rk = refl_tile_key(first.voxel, first.face_id, first.obj_id, fp);
-          queue_refl_ray(f_face + fnn * GLASS_EPS, reflect(-fv, fnn), vec3<f32>(fres_w), qpx,
-                         rk.x, rk.y, true);
+          water_queued = queue_refl_ray(f_face + fnn * GLASS_EPS, water_dir,
+                                        vec3<f32>(fres_w), qpx,
+                                        gi_key0(first.voxel, first.obj_id),
+                                        gi_key1(first.voxel, first.face_id, first.obj_id),
+                                        true) != 0u;
         }
-        let eta_in = 1.0 / ior;
-        let inc = -fv;
-        let ci_in = clamp(dot(-inc, fnn), 0.0, 1.0);
-        let k_in = 1.0 - eta_in * eta_in * (1.0 - ci_in * ci_in);
-        var dir_in = inc;
-        if (glass_q >= 2u) {
-          dir_in = normalize(eta_in * inc + (eta_in * ci_in - sqrt(max(k_in, 0.0))) * fnn);
-        }
-        let turb = max(water_u.color.a, 1.0e-4);
-        let sigma = vec3<f32>(turb, turb * 0.4, turb * 0.2);
-        let depth_cap = 128.0;
-        let t_cap = min(frustum_length, min(WATER_PROBE_T, depth_cap / max(-dir_in.y, 0.05)));
-        let g = trace_glass_water(f_face, -fv, t_cap, fnn, ior, glass_q, first.obj_id);
-        if (g.ray.hit) {
-          let depth = max(f_face.y - g.ray.point.y, 0.0);
-          let fade = 1.0 - smoothstep(depth_cap - 32.0, depth_cap, depth);
-          through = g.tint * exp(-depth * sigma) * fade;
-          best = g.ray;
-          *best_out = g.ray;
-        } else {
+        if (grid_is_far(u32(first.obj_id) + 1u) || footprint > 1.0) {
           through = vec3<f32>(0.0);
+          water_body = 1.0;
           best = world_miss();
           *best_out = world_miss();
+          sky_dir = water_dir;
+        } else {
+          let eta_in = 1.0 / ior;
+          let inc = -fv;
+          let ci_in = clamp(dot(fv, fnn), 0.0, 1.0);
+          let k_in = 1.0 - eta_in * eta_in * (1.0 - ci_in * ci_in);
+          var dir_in = inc;
+          if (glass_q >= 2u) {
+            dir_in = normalize(eta_in * inc + (eta_in * ci_in - sqrt(max(k_in, 0.0))) * fnn);
+          }
+          let turb = max(water_u.color.a, 1.0e-4);
+          let scatter = max(water_u.params.z, 0.0);
+          let sigma = vec3<f32>(turb + scatter, turb * 0.133 + scatter, turb * 0.067 + scatter);
+          let depth_cap = 16.0;
+          let t_cap = min(frustum_length,
+                          min(WATER_PROBE_T, depth_cap * world_vpm / max(-dir_in.y, 0.25)));
+          let g = trace_glass_water(f_face, -fv, t_cap, fnn, ior, glass_q, first.obj_id);
+          if (g.ray.hit) {
+            let path = length(g.ray.point - f_face) / world_vpm;
+            let trans = exp(-path * sigma);
+            through = g.tint * trans;
+            water_body = 1.0 - dot(trans, vec3<f32>(0.2126, 0.7152, 0.0722));
+            best = g.ray;
+            *best_out = g.ray;
+          } else {
+            through = vec3<f32>(0.0);
+            water_body = 1.0;
+            best = world_miss();
+            *best_out = world_miss();
+          }
+          sky_dir = g.dir;
         }
-        sky_dir = g.dir;
         through_transmission = true;
         glass_w = fres_w;
       } else {
@@ -593,22 +712,23 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
       }
     }
     if (glass_w > 1.0 / 255.0) {
-      let f_ndl = max(dot(fnn, sun_dir), 0.0);
-      var f_sun = select(vec3<f32>(0.0), f_shadow.vis, f_shadow.ok);
-      if (fluid_hit) {
-        f_sun = select(vec3<f32>(0.0),
-                       sun_vis_surface(fg, first.voxel, first.face_id, first.obj_id, fnn, f_face),
-                       f_ndl > 0.0);
-      } else if (!f_shadow.ok && f_ndl > 0.0) {
-        f_sun = sun_transmittance(f_face, sun_dir, first.voxel, first.obj_id);
-      }
-      var f_gi = vec3<f32>(0.0);
       let f_amb = sky * GI_SKY_AMBIENT * 0.2;
-      glass_col = brdf_reflected(fm, fnn, fv,
-                                 SurfaceLight(sun_dir, sun_c * f_sun, 1.0, f_amb, f_gi))
-                + emissive_radiance(fm, gi_emit_gain());
-      if (fluid_hit) {
-        water_deep = water_u.color.rgb * (sky + sun_c * dot(f_sun, GI_LUMA) * 0.25);
+      if (fluid_hit && glass_q > 0u) {
+        let sky_refl = water_env(water_dir, sun_dir, sun_c);
+        glass_col = select(sky_refl, vec3<f32>(0.0), water_queued);
+        water_deep = water_u.color.rgb * (f_amb + sun_c * (0.40 * water_sss));
+      } else {
+        let f_ndl = max(dot(fnn, sun_dir), 0.0);
+        var f_sun = select(vec3<f32>(0.0), f_shadow.vis, f_shadow.ok);
+        if (!f_shadow.ok && f_ndl > 0.0) {
+          f_sun = sun_transmittance(f_face, sun_dir, first.voxel, first.obj_id);
+        }
+        glass_col = brdf_reflected(fm, fnn, fv,
+                                   SurfaceLight(sun_dir, sun_c * f_sun, 1.0, f_amb, vec3<f32>(0.0)))
+                  + emissive_radiance(fm, gi_emit_gain());
+        if (fluid_hit) {
+          water_deep = water_u.color.rgb * (f_amb + sun_c * (0.40 * water_sss));
+        }
       }
     }
   }
@@ -660,7 +780,7 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
     let amb = gi_ambient_fallback(n, cov);
     col = brdf_reflected(m, n, v, SurfaceLight(sun_dir, sun_c * sun, 1.0, amb, gi))
         + emissive_radiance(m, gi_emit_gain());
-    if (PBR_REFLECTION_ENABLED != 0u && light_u.g.refl_tier > 0u) {
+    if (PBR_REFLECTION_ENABLED != 0u && light_u.g.refl_tier > 0u && !through_transmission) {
       let f0r = f0_of(m);
       let f0_luma = dot(f0r, GI_LUMA);
       if (f0_luma >= PBR_REFL_MIN_F0 && m.roughness <= PBR_REFL_MAX_ROUGH) {
@@ -668,20 +788,20 @@ fn shade_face(first: WorldHit, origin_voxel: vec3<f32>, ray_dir: vec3<f32>, frus
         col = col - fade * f0r * (amb + gi);
         queue_refl_chain(k0, kv1, best.pal, best.palette_base, nf,
                          fresnel_schlick(f0r, max(dot(v, n), 0.0)) * fade, qpx,
-                         !through_transmission);
+                         true);
       }
     }
     if (fluid_hit) {
-      col = col * through + water_deep * (vec3<f32>(1.0) - through);
+      col = col * through + water_deep * water_body;
     } else {
       col = col * through + refl;
     }
   } else {
     var miss = sky_primary(sky_dir, sun_dir, sun_c) * through;
-    if (fluid_hit) { miss = water_deep; }
-    return mix(glass_col, miss + refl, 1.0 - glass_w);
+    if (fluid_hit) { miss = water_deep * water_body; }
+    return mix(glass_col, miss + refl, 1.0 - glass_w) + water_spec;
   }
-  return mix(glass_col, col, 1.0 - glass_w);
+  return mix(glass_col, col, 1.0 - glass_w) + water_spec;
 }
 
 const DIAG_FACE_SKY: u32 = 8u;
@@ -692,7 +812,8 @@ const DIAG_MAIN_SKY: u32 = 12u;
 
 var<workgroup> cam_pal_wg: u32;
 
-fn dda_hit_record(gid: vec3<u32>, size: vec2<u32>, hit: WorldHit, origin_voxel: vec3<f32>) {
+fn dda_hit_record_raw(gid: vec3<u32>, size: vec2<u32>, point: vec3<f32>, hit_b: bool,
+                      pal: u32, key0: u32, key1: u32, origin_voxel: vec3<f32>) {
   let gid2 = vec2<u32>(u32(gid.x), u32(gid.y));
   let px = gi_record_pixel(gid2 / gi_div());
   if (px.x != gid2.x || px.y != gid2.y) { return; }
@@ -706,13 +827,16 @@ fn dda_hit_record(gid: vec3<u32>, size: vec2<u32>, hit: WorldHit, origin_voxel: 
   let gc_near_h = view_u.inv_view_proj * vec4<f32>(guv.x, guv.y, 0.0, 1.0);
   let gc_far_h = view_u.inv_view_proj * vec4<f32>(guv.x, guv.y, 1.0, 1.0);
   let dir_c = normalize(gc_far_h.xyz / gc_far_h.w - gc_near_h.xyz / gc_near_h.w);
-  let t_c = dot(hit.point - origin_voxel, dir_c);
-  let pack_w = ((gi_u.seq.x & 0xFFu) << 24u) | ((hit.pal & 0x7FFFu) << 1u) | u32(hit.hit);
+  let t_c = dot(point - origin_voxel, dir_c);
+  let pack_w = ((gi_u.seq.x & 0xFFu) << 24u) | ((pal & 0x7FFFu) << 1u) | u32(hit_b);
   textureStore(dda_hit, texel,
-               vec4<u32>(bitcast<u32>(select(0.0, t_c, hit.hit)),
-                         gi_key0(hit.voxel, hit.obj_id),
-                         gi_key1(hit.voxel, hit.face_id, hit.obj_id),
-                         pack_w));
+               vec4<u32>(bitcast<u32>(select(0.0, t_c, hit_b)), key0, key1, pack_w));
+}
+
+fn dda_hit_record(gid: vec3<u32>, size: vec2<u32>, hit: WorldHit, origin_voxel: vec3<f32>) {
+  dda_hit_record_raw(gid, size, hit.point, hit.hit, hit.pal,
+                     gi_key0(hit.voxel, hit.obj_id), gi_key1(hit.voxel, hit.face_id, hit.obj_id),
+                     origin_voxel);
 }
 
 fn dda_hit_unpack(raw: vec4<u32>, origin_voxel: vec3<f32>, dir_voxel: vec3<f32>) -> WorldHit {
@@ -854,7 +978,7 @@ fn reflect_surface_radiance(rhit: WorldHit, org: vec3<f32>, tier: u32,
   let rn = voxel_normal_fast(rgg, rhit.voxel, rhit.face_id, rhit.n);
   let rnf = voxel_face_index(rgg, rn, rhit.obj_id);
   let mr = fetch_material(
-    rhit.palette_base, rhit.pal, rhit.point, rn, rhit.voxel_per_meter, PBR_DEBUG_ASSET);
+    rhit.palette_base, rhit.pal, r_vc, rn, rhit.voxel_per_meter, PBR_DEBUG_ASSET);
   var r_vis = vec3<f32>(0.0);
   if (dot(rn, sun_dir) > 0.0) {
     r_vis = vec3<f32>(cloud_sun_shadow(r_vc, sun_dir));
@@ -888,29 +1012,35 @@ fn reflect_surface_light(rhit: WorldHit, org: vec3<f32>,
 }
 
 fn refl_shade_ray(org: vec3<f32>, dir: vec3<f32>, tier: u32, far_t: f32,
-                  sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>) -> ReflRayShade {
+                  sun_dir: vec3<f32>, sun_c: vec3<f32>, sky: vec3<f32>,
+                  sun_disk: bool) -> ReflRayShade {
   let g0w = make_grid(0u);
   let rhit = world_raycast(g0w, org, dir, far_t, world_cfg_reflect(0.0, 3u));
-  var rc = select(sky_rgb(), sky_primary(dir, sun_dir, sun_c), tier >= 2u);
+  var env = select(sky_diffuse(dir), sky_primary(dir, sun_dir, sun_c), sun_disk);
+  if (!sun_disk) { env = water_env(dir, sun_dir, sun_c); }
+  var rc = select(sky_rgb(), env, tier >= 2u);
+  if (!sun_disk) { rc = env; }
   var t = far_t;
   if (rhit.hit) {
     t = rhit.t;
     let rgg = make_grid(u32(rhit.obj_id) + 1u);
+    let r_vc = voxel_center_world(rgg, rhit.voxel);
     let rn = voxel_normal_fast(rgg, rhit.voxel, rhit.face_id, rhit.n);
-    let mr = fetch_material(rhit.palette_base, rhit.pal, rhit.point, rn,
+    let mr = fetch_material(rhit.palette_base, rhit.pal, r_vc, rn,
                             rhit.voxel_per_meter, PBR_DEBUG_ASSET);
     rc = reflect_surface_radiance(rhit, org, tier, sun_dir, sun_c, sky);
     let transmissive =
       (palette_flags(rhit.palette_base, rhit.pal) & FLAGS_TRANSMISSIVE) != 0u;
     if (!transmissive && tier >= 1u && mr.roughness <= 0.45) {
       let f0 = f0_of(mr);
-      let r_vc = voxel_center_world(rgg, rhit.voxel);
       let cosv = clamp(dot(normalize(org - r_vc), rn), 0.0, 1.0);
       let wgt = fresnel_schlick(f0, cosv);
       let dir2 = reflect(dir, rn);
       let org2 = rhit.point + rn * 0.01;
       let h2 = world_raycast(g0w, org2, dir2, far_t, world_cfg_reflect(0.0, 3u));
-      var rad2 = select(sky_rgb(), sky_primary(dir2, sun_dir, sun_c), tier >= 2u);
+      var env2 = select(sky_diffuse(dir2), sky_primary(dir2, sun_dir, sun_c), sun_disk);
+      if (!sun_disk) { env2 = water_env(dir2, sun_dir, sun_c); }
+      var rad2 = select(sky_rgb(), env2, tier >= 2u);
       if (h2.hit) {
         rad2 = reflect_surface_light(h2, org2, sun_dir, sun_c, sky);
       }
@@ -918,6 +1048,53 @@ fn refl_shade_ray(org: vec3<f32>, dir: vec3<f32>, tier: u32, far_t: f32,
     }
   }
   return ReflRayShade(rc, t);
+}
+
+const WATER_SSR_STEPS: u32 = 40u;
+const WATER_SSR_GROW: f32 = 1.3;
+const WATER_SSR_BIAS: f32 = 1.5;
+
+fn water_ssr(org: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, sun_c: vec3<f32>,
+             hit_out: ptr<function, f32>) -> vec3<f32> {
+  let size = textureDimensions(out_base_tex);
+  let size_f = vec2<f32>(size);
+  let cam = view_u.cam_pos_voxel.xyz;
+  let exposure = bitcast<f32>(eye_adapt_ro[0]);
+  let inv_exp = select(1.0, 1.0 / max(exposure, 1.0e-6), exposure > 0.0);
+  var t = 0.5;
+  *hit_out = 0.0;
+  for (var i = 0u; i < WATER_SSR_STEPS; i = i + 1u) {
+    let q = org + dir * t;
+    let clip = view_u.view_proj * vec4<f32>(q, 1.0);
+    if (clip.w > 1.0e-4) {
+      let ndc = clip.xyz / clip.w;
+      if (abs(ndc.x) < 1.0 && abs(ndc.y) < 1.0 && ndc.z > 0.0 && ndc.z < 1.0) {
+        let uvp = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let c = clamp(vec2<i32>(uvp * size_f), vec2<i32>(0),
+                      vec2<i32>(size) - vec2<i32>(1));
+        let vis = textureLoad(dda_vis, c);
+        if ((vis.w & 1u) != 0u) {
+          let pal = vis_pal(vis);
+          let obj = i32((vis.z >> 19u) & 0x1FFFu) - 1;
+          let g = make_grid(u32(obj) + 1u);
+          if ((palette_flags(g.palette_base, pal) & FLAGS_TRANSMISSIVE) == 0u) {
+            let up = (vec2<f32>(c) + vec2<f32>(0.5)) / size_f;
+            let nn = vec2<f32>(up.x * 2.0 - 1.0, 1.0 - up.y * 2.0);
+            let fw = view_u.inv_view_proj * vec4<f32>(nn, 1.0, 1.0);
+            let rd = normalize(fw.xyz / fw.w - cam);
+            let sc = cam + rd * bitcast<f32>(vis.x);
+            let csc = view_u.view_proj * vec4<f32>(sc, 1.0);
+            if (clip.w > csc.w + WATER_SSR_BIAS) {
+              *hit_out = 1.0;
+              return textureLoad(out_base_tex, c, 0).rgb * inv_exp;
+            }
+          }
+        }
+      }
+    }
+    t = t * WATER_SSR_GROW + 0.5;
+  }
+  return water_env(dir, sun_dir, sun_c);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -943,13 +1120,20 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
     if (is_ray) {
       let org = vec3<f32>(bitcast<f32>(a.x), bitcast<f32>(a.y), bitcast<f32>(a.z));
       let dir = normalize(vec3<f32>(bitcast<f32>(b.x), bitcast<f32>(b.y), bitcast<f32>(b.z)));
-      let ray_tier = select(tier, min(tier, 3u), kind == REFL_KIND_WATER);
-      let far_t = select(REFL_GLASS_FAR_T, WATER_REFL_FAR_T, kind == REFL_KIND_WATER);
-      let rs = refl_shade_ray(org, dir, ray_tier, far_t, sun_dir, sun_c, sky);
+    let ray_tier = select(tier, min(tier, 2u), kind == REFL_KIND_WATER);
+    let far_t = select(REFL_GLASS_FAR_T, WATER_REFL_FAR_T, kind == REFL_KIND_WATER);
+    var rt = far_t;
+    if (kind == REFL_KIND_WATER) {
+      var ssr_hit = 0.0;
+      rad = water_ssr(org, dir, sun_dir, sun_c, &ssr_hit);
+    } else {
+      let rs = refl_shade_ray(org, dir, ray_tier, far_t, sun_dir, sun_c, sky, true);
       rad = rs.rad;
-      let sz = textureDimensions(refl_spec_hit);
-      let c = vec2<i32>(i32(px % sz.x), i32(px / sz.x));
-      textureStore(refl_spec_hit, c, vec4<f32>(rs.t, 0.0, 0.0, 0.0));
+      rt = rs.t;
+    }
+    let sz = textureDimensions(refl_spec_hit);
+    let c = vec2<i32>(i32(px % sz.x), i32(px / sz.x));
+    textureStore(refl_spec_hit, c, vec4<f32>(rt, 0.0, 0.0, 0.0));
     } else {
       let k0 = a.x;
       let k1 = a.y;
@@ -991,6 +1175,7 @@ fn dda_refl_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
   let base = textureLoad(out_base_tex, coord, 0).rgb;
   var px_src = px;
   var ray_px = REFL_FIRST_NONE;
+  var transmissive = false;
   let vis = textureLoad(dda_vis, coord);
   let vpal = vis_pal(vis);
   if ((vis.w & 1u) != 0u && vpal != 0u) {
@@ -1008,27 +1193,23 @@ fn dda_refl_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (fpx != REFL_FIRST_NONE && fpx < refl_cfg.y) { px_src = fpx; }
       }
     } else {
+      transmissive = true;
       let vdiff = split_ray(vec3<u32>(gid.x, gid.y, 0u), textureDimensions(dda_vis));
       let vh = dda_hit_unpack(vis, view_u.cam_pos_voxel.xyz, normalize(vdiff));
       if (vh.hit) {
-        var fk0 = gi_key0(vh.voxel, vh.obj_id);
-        var fk1 = gi_key1(vh.voxel, vh.face_id, vh.obj_id);
-        if ((palette_flags(vh.palette_base, vh.pal) & FLAGS_FLUID) != 0u) {
-          let c = voxel_center_world(vgg, vh.voxel);
-          let rk = refl_tile_key(vh.voxel, vh.face_id, vh.obj_id, c);
-          fk0 = rk.x;
-          fk1 = rk.y;
-        }
-        let fpx = refl_first_lookup(fk0, fk1);
+        let fpx = refl_first_lookup(gi_key0(vh.voxel, vh.obj_id),
+                                    gi_key1(vh.voxel, vh.face_id, vh.obj_id));
         if (fpx != REFL_FIRST_NONE && fpx < refl_cfg.y) { ray_px = fpx; }
       }
     }
   }
   let o = px_src * 3u;
-  var add = vec3<f32>(f32(atomicLoad(&refl_sum[o])),
-                      f32(atomicLoad(&refl_sum[o + 1u])),
-                      f32(atomicLoad(&refl_sum[o + 2u])))
-          * (1.0 / 65536.0);
+  var add = vec3<f32>(0.0);
+  if (!transmissive) {
+    add = vec3<f32>(f32(atomicLoad(&refl_sum[o])),
+                    f32(atomicLoad(&refl_sum[o + 1u])),
+                    f32(atomicLoad(&refl_sum[o + 2u]))) * (1.0 / 65536.0);
+  }
   if (ray_px != REFL_FIRST_NONE) {
     let ro = ray_px * 3u;
     add = add + vec3<f32>(f32(atomicLoad(&refl_ray[ro])),
@@ -1076,13 +1257,13 @@ fn split_ray(gid: vec3<u32>, size: vec2<u32>) -> vec3<f32> {
   return far_world_h.xyz / far_world_h.w - near_world_h.xyz / near_world_h.w;
 }
 
-fn dlss_store_inputs(coord: vec2<i32>, hit: WorldHit, dir: vec3<f32>) {
+fn dlss_store_inputs_at(coord: vec2<i32>, hit_b: bool, point: vec3<f32>, dir: vec3<f32>) {
   let out_size = view_u.dlss.zw;
   if (out_size.x < 1.0) { return; }
   var p = view_u.cam_pos_voxel.xyz + dir * 100000.0;
   var z = 1e+30;
-  if (hit.hit) {
-    p = hit.point;
+  if (hit_b) {
+    p = point;
     z = (view_u.view_proj * vec4<f32>(p, 1.0)).w;
   }
   let c = view_u.view_proj * vec4<f32>(p, 1.0);
@@ -1091,6 +1272,10 @@ fn dlss_store_inputs(coord: vec2<i32>, hit: WorldHit, dir: vec3<f32>) {
   let pre = vec2<f32>((pv.x / pv.w * 0.5 + 0.5) * out_size.x, (0.5 - pv.y / pv.w * 0.5) * out_size.y);
   textureStore(dlss_mvec_tex, coord, vec4<f32>(cur - pre, 0.0, 0.0));
   textureStore(dlss_depth_tex, coord, vec4<f32>(z, 0.0, 0.0, 0.0));
+}
+
+fn dlss_store_inputs(coord: vec2<i32>, hit: WorldHit, dir: vec3<f32>) {
+  dlss_store_inputs_at(coord, hit.hit, hit.point, dir);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -1130,9 +1315,10 @@ fn dda_visible(@builtin(global_invocation_id) gid: vec3<u32>,
                             world_cfg_primary(t_min, 3u));
   var n = vec3<f32>(0.0);
   if (first.hit && (light_u.g.base_flags & BASE_FLAG_IMPLICIT_NORMAL) != 0u) {
-    n = voxel_normal_fast(make_grid(u32(first.obj_id) + 1u), first.voxel, first.face_id, first.n);
     if ((palette_flags(first.palette_base, first.pal) & FLAGS_TRANSMISSIVE) != 0u) {
       n = first.n;
+    } else {
+      n = voxel_normal_fast(make_grid(u32(first.obj_id) + 1u), first.voxel, first.face_id, first.n);
     }
   }
   textureStore(dda_nrm, coord, vec4<f32>(n, 0.0));
@@ -1197,9 +1383,10 @@ fn rt_visible(@builtin(global_invocation_id) gid: vec3<u32>,
   first.point = origin_voxel + dir_voxel * first.t;
   var n = vec3<f32>(0.0);
   if ((light_u.g.base_flags & BASE_FLAG_IMPLICIT_NORMAL) != 0u) {
-    n = voxel_normal_fast(make_grid(u32(first.obj_id) + 1u), first.voxel, first.face_id, first.n);
     if ((palette_flags(first.palette_base, first.pal) & FLAGS_TRANSMISSIVE) != 0u) {
       n = first.n;
+    } else {
+      n = voxel_normal_fast(make_grid(u32(first.obj_id) + 1u), first.voxel, first.face_id, first.n);
     }
   }
   textureStore(dda_nrm, coord, vec4<f32>(n, 0.0));
@@ -1230,6 +1417,7 @@ fn sun_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   var h = dda_hit_unpack(raw, view_u.cam_pos_voxel.xyz, dir);
   if (!h.hit) { return; }
   var g = make_grid(u32(obj_id + 1));
+  if ((palette_flags(g.palette_base, pal) & FLAGS_FLUID) != 0u) { return; }
   var n = textureLoad(dda_nrm, coord).xyz;
   if ((palette_flags(g.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
     var tint = vec3<f32>(1.0);
@@ -1505,7 +1693,9 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   dlss_store_inputs(coord, first, dir_voxel);
   write_output(coord, col);
   gbuf_state(coord, exposed_color(col), vec4<f32>(0.0));
-  if (gi_enabled() && gi_u.params.y > 0.0) { dda_hit_record(gid, size, first, origin_voxel); }
+  if (gi_enabled() && gi_u.params.y > 0.0) {
+    dda_hit_record(gid, size, first, origin_voxel);
+  }
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -1550,8 +1740,8 @@ fn dda_glass(@builtin(global_invocation_id) gid: vec3<u32>,
     write_output(coord, col);
     let glass_exposed = exposed_color(col);
     gbuf_state(coord, glass_exposed, vec4<f32>(glass_exposed, 1.0));
-    if (gi_enabled() && gi_u.params.y > 0.0) {
-      if (fluid || ((light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u) < 2u) {
+    if (gi_enabled() && gi_u.params.y > 0.0 && !fluid) {
+      if (((light_u.g.base_flags >> GLASS_QUALITY_SHIFT) & 3u) < 2u) {
         dda_hit_record(pgid, size, best, origin_voxel);
       } else {
         dda_hit_record(pgid, size, first, origin_voxel);
@@ -1566,6 +1756,15 @@ fn gi_light_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
   lt_sweep_slot(gid.x);
 }
 
+const GI_SKIP_N: f32 = 64.0;
+const GI_SKIP_PERIOD: u32 = 16u;
+
+fn gi_cell_skip(a: IrcAddr, face: u32, h: IrcHit) -> bool {
+  if (h.n < GI_SKIP_N || gi_u.flags.z > 0.5) { return false; }
+  let salt = (bitcast<u32>(a.v.x) * 0x9E3779B1u) ^ (bitcast<u32>(a.v.z) * 0x85EBCA77u)
+             ^ (a.level * 0x27D4EB2Fu) ^ (face * 0x165667B1u) ^ (a.obj * 0xC2B2AE3Du);
+  return ((gi_u.seq.x + salt) & (GI_SKIP_PERIOD - 1u)) != 0u;
+}
 
 @compute @workgroup_size(16, 16, 1)
 fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1606,6 +1805,10 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   let g = make_grid(u32(h.obj_id) + 1u);
   let n = voxel_normal_fast(g, h.voxel, h.face_id, h.n);
   let s = gi_surface(h, g, n, h.face_id);
+  if (gi_cell_skip(s.addr, s.face, irc_lookup(s.addr, s.face))) {
+    res_store_next(idx, res_none());
+    return;
+  }
   var r = res_begin(s.p, s.n, gi_key0(h.voxel, h.obj_id),
                     gi_key1(h.voxel, h.face_id, h.obj_id), gi_u.seq.z);
   let clip = gi_u.prev_view_proj * vec4<f32>(h.point, 1.0);
@@ -1702,6 +1905,7 @@ fn gi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = voxel_normal_fast(g, h.voxel, h.face_id, h.n);
   let s = gi_surface(h, g, n, h.face_id);
   let maturity = irc_lookup(s.addr, s.face);
+  if (gi_cell_skip(s.addr, s.face, maturity)) { return; }
   var spp = min(gi_sample_base() * gi_sample_boost(maturity.n), GI_SPP_MAX);
   if (gi_u.flags.w > 0.5) { spp = min(gi_sample_base(), 1u); }
   let seed0 = gi_mix(seed + 0x3C6EF372u);

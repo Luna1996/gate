@@ -320,9 +320,9 @@ pub mod wgsl_consts {
   pub const MAX_LEVEL: u32 = 4;
 
   pub const NODE_FIXED_WORDS: u32 = 3;
-  pub const CHUNK_INDEX_CAP: u32 = 64;
-  pub const CHUNK_INDEX_WORDS: u32 = 262_144;
-  pub const TREE_BASE: u32 = 262_144;
+  pub const CHUNK_INDEX_CAP: u32 = 96;
+  pub const CHUNK_INDEX_WORDS: u32 = 884_736;
+  pub const TREE_BASE: u32 = 884_736;
 
   pub const PALETTE_WORDS: u32 = crate::brickmap::wire::PALETTE_WORDS as u32;
 
@@ -1494,7 +1494,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     beam_cache.out_base = Some(tex);
     beam_cache.out_base_size = scale.size;
 
-    let refl_cap = refl_px * 2;
+    let refl_cap = refl_px * 4;
     let make_buf = |label: &str, bytes: u64| {
       render_device.create_buffer(&BufferDescriptor {
         label: Some(label),
@@ -1506,7 +1506,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     beam_cache.refl_req = Some(make_buf("gate_refl_req", refl_cap * 12 * 4));
     beam_cache.refl_sum = Some(make_buf("gate_refl_sum", refl_px * 3 * 4));
     beam_cache.refl_ray = Some(make_buf("gate_refl_ray", refl_px * 3 * 4));
-    let refl_slots = refl_px.next_power_of_two().clamp(1024, 1u64 << 21);
+    let refl_slots = refl_px.next_power_of_two().saturating_mul(2).clamp(1024, 1u64 << 22);
     beam_cache.refl_first = Some(make_buf("gate_refl_first", refl_slots * 4 * 4));
     beam_cache.refl_meta = Some(make_buf("gate_refl_meta", 16));
     let cfg_buf = render_device.create_buffer(&BufferDescriptor {

@@ -35,12 +35,12 @@ fn chunk_rel(origin: IVec3, dims: IVec3, chunk: IVec3) -> Option<IVec3> {
 }
 
 const OCC_GROUP: i32 = 4;
-const OCC_GROUPS: usize = 16 * 16 * 16;
+const OCC_GROUPS: usize = 24 * 24 * 24;
 pub const OCC_WORDS: usize = OCC_GROUPS * 2;
 
 #[inline]
 fn occ_bit(rel: IVec3) -> usize {
-  let g = (rel.x >> 2) as usize + ((rel.y >> 2) as usize) * 16 + ((rel.z >> 2) as usize) * 256;
+  let g = (rel.x >> 2) as usize + ((rel.y >> 2) as usize) * 24 + ((rel.z >> 2) as usize) * 576;
   let w = (rel.x & 3) as usize | (((rel.y & 3) as usize) << 2) | (((rel.z & 3) as usize) << 4);
   g * 64 + w
 }
@@ -50,7 +50,7 @@ const _: () = assert!(
   OCC_WORDS * 32 == CHUNK_INDEX_CAP.pow(3),
   "位图必须逐 chunk 一位地覆盖整个索引区（64³ 槽）"
 );
-const _: () = assert!(OCC_WORDS == 8192, "trace.wesl::OCC_WORDS 必须同值");
+const _: () = assert!(OCC_WORDS == 27648, "trace.wesl::OCC_WORDS 必须同值");
 
 #[inline]
 fn slab_axes(i: u32) -> (u32, u32, u32) {
@@ -1007,6 +1007,7 @@ pub struct VolumesBuilder {
   force_full: bool,
   slot_tree: Vec<(u32, u32)>,
   page_hi: [usize; 2],
+  page1_cap_words: usize,
   slot_free: Vec<(u32, u32)>,
 }
 
@@ -1065,6 +1066,7 @@ impl VolumesBuilder {
       force_full: true,
       slot_tree: Vec::new(),
       page_hi: [0, 0],
+      page1_cap_words: crate::wesl_consts::trace_consts().seg_words as usize,
       slot_free: Vec::new(),
     }
   }
@@ -1103,6 +1105,7 @@ impl VolumesBuilder {
       force_full: true,
       slot_tree: Vec::new(),
       page_hi: [0, 0],
+      page1_cap_words: crate::wesl_consts::trace_consts().seg_words as usize,
       slot_free: Vec::new(),
     }
   }
@@ -1214,6 +1217,11 @@ impl VolumesBuilder {
     self.force_full = true;
   }
 
+  pub fn set_page1_cap_words(&mut self, words: usize) {
+    let seg = crate::wesl_consts::trace_consts().seg_words as usize;
+    self.page1_cap_words = words.min(seg).max(1);
+  }
+
   fn alloc_tree_slot(
     &mut self,
     volume_idx: usize,
@@ -1244,10 +1252,11 @@ impl VolumesBuilder {
       );
     }
     let hi = self.page_hi[page];
-    if hi + need > seg {
+    let limit = if page == 0 { seg } else { self.page1_cap_words };
+    if hi + need > limit {
       return None;
     }
-    let cap = cap_hint.clamp(need, seg - hi);
+    let cap = cap_hint.clamp(need, limit - hi);
     self.page_hi[page] = hi + cap;
     Some(((page * seg + hi) as u32, cap as u32))
   }
@@ -1271,10 +1280,72 @@ impl VolumesBuilder {
     let mut page_used = [0usize; 2];
     let mut relocated = 0usize;
     let mut palette_total_words = 0usize;
+    let needs: Vec<usize> = self.builders.iter().map(|b| b.buffers().b_struct.len()).collect();
+    if n > 1 && (1..n).any(|i| (self.slot_tree[i].1 as usize) < needs[i]) {
+      let old_bases: Vec<u32> = (0..n).map(|i| self.slot_tree[i].0).collect();
+      let mut compact = false;
+      for (i, &need) in needs.iter().enumerate().skip(1) {
+        if (self.slot_tree[i].1 as usize) >= need {
+          continue;
+        }
+        let cap_hint = need.saturating_mul(2).max(need + (1 << 20));
+        let old = self.slot_tree[i];
+        if let Some(slot) = self.alloc_tree_slot(i, need, cap_hint) {
+          self.slot_tree[i] = slot;
+          if old.1 > 0 {
+            self.slot_free.push(old);
+          }
+        } else {
+          compact = true;
+          break;
+        }
+      }
+      if compact {
+        self.slot_free.retain(|(base, _)| (*base as usize) < seg);
+        for i in 1..n {
+          self.slot_tree[i] = (0, 0);
+        }
+        self.page_hi[1] = 0;
+        for (i, &need) in needs.iter().enumerate().skip(1) {
+          if need == 0 {
+            continue;
+          }
+          let cap_hint = need + (need >> 1).max(1 << 20);
+          if let Some(slot) = self.alloc_tree_slot(i, need, cap_hint) {
+            self.slot_tree[i] = slot;
+          } else {
+            bevy::log::warn_once!(
+              target: "gate",
+              "树区第 1 页装不下 v{i}（需要 {need} 字、上限 {} 字）⇒ 本帧不挂该体",
+              self.page1_cap_words
+            );
+          }
+        }
+      }
+      if !full {
+        for (i, &old_base) in old_bases.iter().enumerate().skip(1) {
+          let slot = self.slot_tree[i];
+          if slot.1 == 0 || slot.0 == old_base {
+            continue;
+          }
+          let bytes = words_to_bytes(&self.builders[i].buffers().b_struct);
+          if !bytes.is_empty() {
+            struct_blobs_p1.push(((slot.0 as usize - seg) * 4, bytes));
+          }
+          relocated += 1;
+        }
+      }
+      bevy::log::debug!(
+        target: module_path!(),
+        "树区第 1 页迁移（{}，高水位 {} 字）",
+        if compact { "重排" } else { "扩容" },
+        self.page_hi[1]
+      );
+    }
     for i in 0..n {
-      let need = self.builders[i].buffers().b_struct.len();
-      if (self.slot_tree[i].1 as usize) < need {
-        let cap_hint = if i == 0 { world_cap } else { need.saturating_mul(2) };
+      let need = needs[i];
+      if i == 0 && (self.slot_tree[i].1 as usize) < need {
+        let cap_hint = world_cap;
         match self.alloc_tree_slot(i, need, cap_hint) {
           Some(slot) => {
             let old = std::mem::replace(&mut self.slot_tree[i], slot);
@@ -1285,11 +1356,7 @@ impl VolumesBuilder {
               let bytes = words_to_bytes(&self.builders[i].buffers().b_struct);
               if !bytes.is_empty() {
                 let at = slot.0 as usize;
-                if at >= seg {
-                  struct_blobs_p1.push(((at - seg) * 4, bytes));
-                } else {
-                  struct_blobs.push((at * 4, bytes));
-                }
+                struct_blobs.push((at * 4, bytes));
               }
               relocated += 1;
             }

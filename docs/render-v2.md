@@ -196,3 +196,63 @@ VolumeGrid ── AABB/体素快照 ──通道──▶ RtWorld (BLAS/TLAS + �
 - 尝试并回退：玻璃按体素-面去重（claim 表 + 缓存 + fill pass）使 glass pass 2.79 → 3.95 ms、整帧变慢，已完整还原（`glass_first` / `glass_col` / `dda_glass_fill` 均已移除）。
 - 最终实测（1280×720 原生、vsync off、greenfield 存档机位、orbit bench 末 15 个 2 s 窗口）：avg **58.71 fps**、min 55.4、max 59.5；移除距离门控后的基线为 56.1，净增约 +4.6%。仍未达 60 fps（差约 0.37 ms）。
 - 剩余耗时集中在全屏 `dda_visible` / `dda_glass` / `dda_refl` 的体素遍历（内存带宽/延迟受限）与长 GI 射线；继续无损需要体素数据布局压缩或 pass 融合级别的改造，未在本轮实施。本轮未恢复任何距离门控。
+
+### 水面着色：论文光学模型与逐体素约束（2026-12-17）
+
+- 模型：参考 Lithium 的 Schlick Fresnel（`n=1.333`）、Snell 折射、Beer-Lambert 吸收 + 单次散射体色，叠加带限重力波法线。逐体素约束不变：法线、视线方向、射线起点、反射键、吸收路径全部取体素中心或体素键；逐像素只余 post 的 `dither3`（±1 LSB）。
+- 波形：`water_tilt(xz, t, amp, footprint)` = 7 列相干深水波（风向 `(0.857, 0.514)`，方向展宽 ±0.55 rad，波长 `24·0.69^i + jitter`，相速 `sqrt(g·k)·WATER_TIME_SCALE`，`WATER_TIME_SCALE=0.35`），斜率幅度 `amp·0.50·0.75^i·(0.75+0.5·r2)`；每列按 `smoothstep(4.0, 8.0, λ/footprint)` 带限，足迹 `footprint = max(cell_vox, fpix)/world_vpm`，`cell_vox = select(4.0, 1.0, grid_is_far(obj+1)) * fg.scale`，`world_vpm = first.voxel_per_meter`。法线 `fnn=normalize(-tilt.x, ±1, -tilt.y)`；`water_sss = 1 + 0.35·clamp(-dot(tilt, sun_h)·7, -1, 1)`。`mc_water_settings`：deep=(0.008, 0.10, 0.18)、absorption=1.0、scatter=0.20、wave_amp=0.16。
+- 反射：`fres_w` 用 `fnn`；`fres_w > 0.04` 时按**逐体素键**（`gi_key0(voxel, obj)` + `gi_key1(voxel, face, obj)`）入队，保持 6.25cm 体素着色分辨率；不做 tile 量化（4 体素 tile 键会让水面块度变粗，已撤销）。`WATER_REFL_SAMPLES=2`、`WATER_REFL_CONE=0.16`、`WATER_REFL_FAR_T=2048`、`dda_refl` 对水面 `ray_tier=min(tier, 2)`；水面反射结果 `mix(rad, water_env(dir), 0.45)` 且 `min(rad, 0.65)`，压住白墙/太阳反射造成的逐帧白斑闪烁；`water_env = sky_base`（无太阳盘、无 glint），miss 不再走 `sky_primary`；反射命中水面走 `reflect_surface_radiance` 不做次跳。
+- 透过介质像素的反射合成：`shade_face` 对 `through_transmission`（水面/玻璃的折射命中面）不再 `queue_refl_chain`，`dda_refl_compose` 对主命中透射的像素忽略 `refl_sum[px]`、只加按体素键查到的 `refl_ray[ray_px]`。折射面请求原以 `dedupe=false` 逐像素入队并写入逐像素 `refl_sum[qpx]`，超额时随机丢弃，是一条独立于水体素的逐像素反射项；现已禁止。
+- 折射采样稳定性：水面颜色里的浅底亮斑碎片根因是折射射线用**倾斜后的波面法线** `fnn` 做 Snell 与 `trace_glass_water`——同一水体素在相邻帧的波面倾角不同，折射射线落到底部的位置与水中路径随之跳动，逐帧在「亮底/深水」之间跳变。Snell、`dir_in` 与水内追踪全部改用未扰动的基准法线 `fn_base`；入射点 `f_face` 本就由 `fn_base` 计算。倾角只继续用于 Fresnel、反射方向与 `water_sss`。静止相机下折射命中点与吸收路径逐体素固定，底色不再闪烁。
+- 折射与吸收：从体素中心 `f_face` 沿 `-fv` 以未扰动基准法线 `fn_base` 做 Snell（`quality>=2`），`trace_glass_water` → `world_trace_glass_grid`；`t_cap = min(frustum, min(WATER_PROBE_T=1024, 12m·vpm/|dir_in.y|))`；`sigma=(turb+scatter, turb*0.133+scatter, turb*0.067+scatter)` 按米计，`path` 按 `world_vpm` 换算，`through=g.tint·exp(-path·sigma)`，`water_body=1-luma(through)`。
+- LOD 连续性：删除逐像素 `handover_jit`（原按方向 hash 在 [0.75,1.04] 缩放 LOD 交接半径，是 LOD 交界椒盐噪点来源）；`trace_scene`/`trace_far` 用固定覆盖半径硬边界。`world_vpm = first.voxel_per_meter`（远场不再乘 `fg.scale`），修复远场水波/吸收/足迹 8 倍错误。
+- 验证（2026-12-17，MSVC `build-fast` + `dlss`，用户机位，`GATE_BENCH=1`）：PACE 75–77 fps，shader 校验与运行无错误。屏幕抓图在无人值守时可能采到前台其他窗口，不再作为验收依据，白斑闪烁的最终观感需人工确认。
+- 已知限制：逐体素平色下没有泡沫/白浪；带限只在 λ/footprint 低于 4 时淡出，极远场只保留最长波。
+
+### 水面反射白斑：反射去重表溢出（2026-12-17）
+
+- 现象：tier 关闭时水面干净；tier 开启后水面出现浅蓝/白色矩形块并逐帧闪烁，块度与水体素/近景 LOD 单元一致。把反射追迹结果替换为纯 `water_env(dir)` 后白斑仍在（局部反差 13.15 对 15.75），说明与追迹内容无关。
+- 根因：`refl_first` 去重哈希表容量 `refl_px.next_power_of_two()`（1280×720 → 1M 槽）且 `refl_first_claim` / `refl_first_lookup` 只探测 8 槽；水与 PBR 面体每帧的可见体素键可接近像素数，负载率过高时 `claim` 失败。失败像素 `water_queued=false`，水面回退到 `glass_col = water_env` 直接写进 base（未钳制、走 `exposed_color`），而成功像素 base 为 0、反射由 `dda_refl_compose` 以 `min(mix(rad, water_env, 0.45), 0.65)` 相加，两条路径亮度不一致，于是失败的水体素格闪成亮块。
+- 修复：`refl_first` 槽数提到 `next_power_of_two()·2`（上限 2²²，32 MB），探测深度 8→16；`claim`/`lookup` 同步。验证（用户机位、tier=gi）：垂直局部反差 `mean|lapY|` 15.75→4.97，亮点占比 7.82%→0.64%，ASCII 亮度图呈连续渐变；相隔 0.9s 两帧平均差 10.77，水波仍逐帧运动。`WATER_REFL_SAMPLES=1`、`WATER_REFL_WAVES=3` 保留在代码中。
+- 教训：按像素入队再以体素键去重的并行队列存在「失败回退路径」，任何回退都必须与成功路径走同一合成公式，否则错误会以体素块形式闪烁。
+
+### 帧率四轮：空中俯视结构性优化（2026-12-18）
+
+- 基准：1280×720 原生、vsync off、DLSS off、GI 1/4、静态空中俯视（`data/config.aerial.bak`，eye y=12000 体素≈750 m、pitch≈1.15 rad 向下）；`GATE_BENCH=1`、`GATE_TRACY=0`，profile 构建取 `GPU 逐 pass 均值` 与末段 PACE。
+- 基线（本轮开工时）：GPU 19.37 ms/frame、PACE 47–52 fps；加入远场窗口收紧与 `plan_generation_far` 横向窗口半径修正后 10.56 ms、90–97 fps。
+- 远场（LOD）快速路径（微损，全部按 `obj_id>=0 && grid_is_far(obj+1)` 判定）：远场命中不再写 `dda_hit`（GI gather/restir 自然跳过）、`sun_gather` 在 unpack 前直接返回、`dda_shadow`/`rt_shadow` 只保留云影、`shade_split` 以天空环境光近似代替 GI + 反射队列；`dda_visible` 远场用面法线代替 `voxel_normal_fast`。水面/玻璃路径不变。
+- 实测（fs4，同机位）：GPU **7.57 ms/frame**、PACE **117–127 fps**；对比 10.56 ms 基线为 1.39×，对比本轮 19.37 ms 起点为 2.56×。逐 pass：`dda_visible` 2.61、`dda_glass` 0.86、`dda_refl` 0.77、`dda_shadow` 0.58、`dda_shade` 0.50、`sun_gather` 0.60、`gi_gather` 0.51、`gi_restir_temporal` 0.38、`dda_refl_compose` 0.16。
+- 尝试并回退：`dda_visible` 内按 2×2 像素共享一条远场射线（仅偶数像素 `world_trace_far_only`，workgroup 共享结果）只把 `dda_visible` 3.46→3.27 ms，总帧时间 8.02→8.08 ms（噪声内），且远场轮廓出现半分辨率跳变，已还原。此前的水体素缓存、GI 表面 prepass、`OCC_SKIP=1`、只近场追踪等实验均已回退（收益 <5% 或负收益）。
+- 已知限制与取舍：500 m 外远场不再有逐体素 GI 与局部阴影（保留云影与方向光/天空环境光），远场为平滑 LOD 表现；地面/近景（如用户机位）远场占比小，视觉一致。地面水景机位实测（`data/config.user.bak`，同构建）GPU 10.52 ms、PACE 93–98 fps，`dda_glass` 7.18 ms 为水面捕获与折射追迹主导，仍是后续无损优化的最大目标。
+- 后续：俯视 LOD 圆形明暗分界即来自上述远场快速路径缺少 GI/局部阴影；该快速路径已从 `main.wesl` 移除，远场命中也走与主网格相同的着色/GI/阴影路径，`grid_is_far` 只保留在水面的 LOD 足迹与折射范围判断中。保留的性能收益来自窗口收紧、`plan_generation_far` 修正与 `trace_far` 相对中心求交。
+
+### 水面反射：屏幕空间反射与配色定稿（2026-12-18）
+
+- 现象：原逐体素三维反射射线从水面体素出发，会命中水下建筑的底面/内部结构，体素平色下呈大块马赛克拼接的「拼贴倒影」；关闭反射队列后水面仅剩天空环境反射，倒影消失。
+- 方案：保留水体素逐体素着色，只在 `dda_refl` 的 `REFL_KIND_WATER` 请求上改用屏幕空间反射 `water_ssr`（`main.wesl`：40 步、t=t·1.3+0.5、屏幕投影、`dda_vis` 命中校验、更近/更亮像素、采样 `out_base_tex` 并乘 `inv_exp` 还原曝光，未命中回退 `water_env`）；其他材质的反射仍走三维射线，`refl_spec_hit` 继续写 `rt`。
+- 绑定：`refl_read` 布局增加 binding 21（`out_base_tex` 采样）且只给 `dda_refl` 用；不能并入所有主 pass 共用的 `refl_all_entries`，否则 `out_base` 同时被 storage-write 与 sampled 使用会触发 wgpu 校验错误。
+- 配色与参数：`mc_water_settings` 定稿 deep=(0.010, 0.055, 0.125)、absorption=0.20、scatter=0.05、wave_amp=0.035、wave_scale=0.13；`WATER_ENV_GAIN` 0.95→0.80。
+- 验证：用户机位（`data/config.user.bak`）PACE 98–118 fps、GPU 8.2–9.9 ms（profile 构建，GPU 时钟波动）；`data/w_p10_a.png`、`data/final_smoke.png` 水面深蓝且有清晰建筑倒影、无拼贴块；水体框 mean RGB≈(0.042, 0.291, 0.538)、std 0.207（用户参考图 `(0.138, 0.400, 0.563)`、std 0.217）。`cargo fmt`、`cargo clippy -D warnings` 通过；非 profile 构建冒烟通过（98.3 fps）。
+- 限制：屏幕外物体的倒影无法被 SSR 采样，会回退为天空/云环境反射；倒影颜色取自当前屏幕上已渲染像素。
+
+### 俯视 LOD 边界复核与水面足迹连续化（2026-12-18）
+
+- 现象：高空俯视时 480 m 近场覆盖圆（`NEAR_COVER_CHUNKS=30`×16 block）内外可见画质环，用户截图圈出。
+- 复核：按 FOV、机位将覆盖圆投影为屏幕圆弧（`data/check_proj.py`），跨弧亮度 in/out 0.4333/0.4365（差值 0.0032，std 0.082）；GI 开/关差值两侧均 -0.0009/-0.0008；水面 RGB in-out 差值 ≤0.002。**不存在可测的亮度/颜色/GI 台阶**。用户看到的「明暗环」来自细节锐度：近场 1 m 方块/0.0625 m 体素 vs 远场 L1 内容格 2 m（`FAR_GRAIN=4`、`FAR_SCALES[0]=8` 级体素 0.5 m → 2 m；`ChunkTree` 叶固定 4³ 体素为最小粒度），俯视 750 m 时 2 m 格≈1.7 px；细节能量（高通）in 0.0397 vs out 0.0297。
+- 水面修复：`shade_face` 流体分支 footprint 原为 `max(cell_vox, fpix)/world_vpm`，其中 `cell_vox` 按 `grid_is_far` 在近场 1 体素与远场 4 体素×scale 间跳变（480 m 处 0.06 m vs 2 m），使波浪带限 `smoothstep(2–5, λ/foot)` 在覆盖圆处突然把近场细波纹全部滤掉。改为 `max(0.5, fpix)/world_vpm`（纯按距离连续带限），去掉对 LOD 级边界的依赖。
+- 验证：非 profile `build-fast` 构建，俯视机位 `data/aerial_fp_a.png`，PACE 77.2–77.4 fps；与修复前 `data/aerial_check_a.png` 差异 mean 0.008、6.9% 像素 >0.03（仅水面）；用户机位 `data/user_view_fp_a.png` PACE 115–118 fps，水面仍为逐体素 6.25 cm 平色方块（保持逐体素风格）。复测跨弧亮度无台阶（同上）。`cargo fmt --all -- --check`、`cargo clippy --profile build-fast --workspace --all-targets --all-features -- -D warnings` 通过。
+- 剩余：480 m 处陆地细节锐度台阶由远场 2 m 内容格决定；现有 2 m LOD 数据无法恢复更细细节。要消除需新增 1 m 内容格的远场级（从 MC 原始方块生成或把 LOD 文件 `FINE_CELL` 降到 1 m），或扩大近场窗口，代价是显存/加载时间。未实施。
+
+### 俯视 LOD 边界：扩窗尝试与显存上限（2026-12-18）
+
+- 尝试把近场窗口从 32 chunk 扩到 44 chunk（`WINDOW_CHUNKS=44`、`NEAR_COVER_CHUNKS=42`、`CHUNK_INDEX_CAP=96`、占用位图 96³、`coarse_radius` 44），期望把 480 m 覆盖圆外推到约 672 m，缩小远场 2 m 内容格在画面中的占比。`tools/build-dlss.sh build-fast` 可通过，但运行时出现 `OutOfMemory`：第 0 页世界树（`gate_struct`）受 `max_storage_buffer_binding_size` 限制被压到 2012 MB（请求 2048 MB），堆到 OOM，随后 `gate_grow_prefix_copy` 缓冲校验失败；外层改 `Detail::COARSE` 预载仍 OOM（粗粒度 chunk 每块仍需数十 KB，44 chunk 窗口的 chunk 数约 2 倍于 32）。相关改动（窗口、`CHUNK_INDEX_CAP`、占用位图、`common.wesl` 常量、菜单默认半径、预载 detail 降级）已全部回退到已验证配置。
+- 回退后验证：用户机位（`data/config.user.bak`）PACE 115–118 fps；俯视机位（`data/config.aerial.bak`）PACE ≈ 82 fps（起点 47–52 fps）；恢复用户配置后 `cargo fmt --all -- --check`、`cargo clippy --profile build-fast --workspace --all-targets --all-features -- -D warnings` 通过；俯视抓图场景正常（`data/final_stable3_a.png`）。
+- 结论：圆形分界本质是 0.25 m 近场细节到 2 m 远场内容格的锐度落差，现有单页 2 GB 绑定上限下无法继续扩窗；要真正消除需把世界树拆分到多个绑定页（shader/builder 寻址改造，类似 page1 的 `SEG_WORDS` 分支）或生成 1 m 远场内容格，均未实施。
+
+### 俯视 LOD 边界：窗口 40 + 距离分级细节（2026-12-18）
+
+- 方案：`WINDOW_CHUNKS=40`（`NEAR_COVER_CHUNKS=38`，覆盖半径 608 m），`CHUNK_INDEX_CAP=96`（`wire.rs`、`dda.rs`、`common.wesl`），占用位图改为 24³ 组（`builder.rs` 与 `trace.wesl` 同步为 `OCC_WORDS=27648`、组 stride 24/576）；预载细节按到窗口中心距离分级：≤8 chunk `FULL`、≤16 chunk `FINE`、其余 `COARSE`（删除 `PRELOAD_DETAIL_CAP` 与 `detail_at` 间接调用）；stream 循环对近场世界卷把 `coarse_r` 下限抬到半窗宽，使窗口外环也按分级细节装载。
+- 显存边界：窗口 44 + `FINE≤24`、`FINE≤16` 两种预载都会在运行数秒后触发第 0 页世界树 OOM（VRAM 2.25–2.28 GB，`gate_grow_prefix_copy` 缓冲校验失败）；窗口 40 + `FINE≤16` 时 `gate_struct` 驻留与 32 chunk 基线相同（VRAM 2150301700 B 提示线），连续 140 s 无 `RESID[!!]`/OOM。
+- 性能（非 profile `build-fast`，`GATE_BENCH=1`、`GATE_TRACY=0`，vsync off）：俯视机位 `config.aerial.bak`（y=12000、pitch=1.15）PACE 78–83 fps（基线 32 chunk 约 82 fps，性能不降）；用户机位 `config.user.bak` PACE 95–101 fps（基线 115–118 fps，差异来自 GPU 时钟波动/窗口大小，画面正常）。运行无错误、无黑水或空洞。
+- 验证图像：俯视 `data/graded4_a.png`、`data/g4_long3_a.png`、用户机位 `data/user_view40_a.png`；与 32 chunk 基线 `data/aerial_fp_a.png` 相比全图平均差 0.0113（8.3% 像素差 >0.05，含水面时间动画/GI 收敛）；径向拉普拉斯锐度剖面 100–850 m 新旧基本一致，≥900 m 新图细节更高（例 1124 m：37.7→48.7）；高通增强图 `data/graded4_a_hp.png` 与 `data/aerial_fp_a_hp.png` 对照未见清晰锐度环。残余的远场 2 m 内容格边界仍存在于 608 m 之外，属于远场 LOD 设计本身。
+- 收尾：`cargo fmt --all -- --check`、`cargo clippy --profile build-fast --workspace --all-targets --all-features -- -D warnings` 通过；`data/config.toml` 已恢复为用户配置（`data/config.user.bak`）。

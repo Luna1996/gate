@@ -19,16 +19,16 @@ pub(crate) fn initial_box(center: IVec3) -> (IVec3, IVec3) {
   ((c - IVec3::splat(START_CHUNKS)) * chunk, (c + IVec3::splat(START_CHUNKS + 1)) * chunk)
 }
 
-pub const FAR_SCALES: [i32; 3] = [4, 8, 16];
+pub const FAR_SCALES: [i32; 4] = [8, 16, 32, 64];
 
 pub const DEFAULT_REQUEST_BYTES: usize = 2 * 1024 * 1024 * 1024;
-pub const FAR_GRAIN: i32 = 16;
+pub const FAR_GRAIN: i32 = 4;
 const MOUNT_PER_FRAME: usize = 32;
 const MOUNT_WORDS_PER_FRAME: usize = 1024 * 1024;
 
-const FAR_CONTENT_LAYERS_DEFAULT: [i32; 3] = [3, 1, 1];
+const FAR_CONTENT_LAYERS_DEFAULT: [i32; 4] = [2, 1, 1, 1];
 
-pub fn far_content_layers(content_y: Option<(i32, i32)>) -> [i32; 3] {
+pub fn far_content_layers(content_y: Option<(i32, i32)>) -> [i32; 4] {
   let Some((lo, hi)) = content_y else {
     return FAR_CONTENT_LAYERS_DEFAULT;
   };
@@ -39,7 +39,7 @@ pub fn far_content_layers(content_y: Option<(i32, i32)>) -> [i32; 3] {
   })
 }
 
-pub fn far_coverage_voxels(vol: usize, budget_bytes: usize, layers: [i32; 3]) -> i32 {
+pub fn far_coverage_voxels(vol: usize, budget_bytes: usize, layers: [i32; 4]) -> i32 {
   let ladder = far_radius_ladder(gate_render::pool_capacity_chunks_far(budget_bytes), layers);
   let (_, r_out) = ladder[(vol - 1).min(ladder.len() - 1)];
   (r_out + 1 - SEAM_MARGIN).max(1) * gate_voxel::CHUNK_SIZE * FAR_SCALES[vol - 1]
@@ -52,7 +52,7 @@ pub fn attach_far_levels(
   budget_bytes: usize,
 ) {
   let slots = material_slots(pbr_ids.len());
-  attach_far_levels_with(volumes, center, FAR_CONTENT_LAYERS_DEFAULT, budget_bytes, |g| {
+  attach_far_levels_with(volumes, center, FAR_CONTENT_LAYERS_DEFAULT, budget_bytes, None, |g| {
     for (id, entry) in slots.iter() {
       g.palette_mut().set(*id, *entry);
     }
@@ -61,14 +61,22 @@ pub fn attach_far_levels(
 
 pub fn attach_far_levels_mc(volumes: &mut Volumes, center: IVec3, budget_bytes: usize) {
   let layers = far_content_layers(Some(crate::mc::content_y()));
-  attach_far_levels_with(volumes, center, layers, budget_bytes, |_| {});
+  attach_far_levels_with(
+    volumes,
+    center,
+    layers,
+    budget_bytes,
+    Some(crate::mc::content_y()),
+    |_| {},
+  );
 }
 
 fn attach_far_levels_with(
   volumes: &mut Volumes,
   center: IVec3,
-  layers: [i32; 3],
+  layers: [i32; 4],
   budget_bytes: usize,
+  content_y: Option<(i32, i32)>,
   fill_palette: impl Fn(&mut gate_voxel::VolumeGrid),
 ) {
   const WINDOW_CHUNKS: i32 = 32;
@@ -80,11 +88,17 @@ fn attach_far_levels_with(
     let (_, r_out) = ladder[k];
     dims.x = 2 * r_out + 2;
     dims.z = 2 * r_out + 2;
+    let span = gate_voxel::CHUNK_SIZE * scale;
+    let lo_c = content_y.map_or(0, |(lo, _)| lo.div_euclid(span));
+    let rows = content_y
+      .map_or(dims.y, |(lo, hi)| ((hi + span - 1).div_euclid(span) - lo.div_euclid(span)).max(1));
+    dims.y = rows;
     let dims = dims;
     let vol = volumes.add_far_level(scale as f32);
     let g = &mut volumes.list[vol];
     fill_palette(g);
     let c = (center / scale).div_euclid(IVec3::splat(gate_voxel::CHUNK_SIZE));
+    let c = IVec3::new(c.x, if content_y.is_some() { lo_c + rows / 2 } else { c.y }, c.z);
     g.set_stream_window(Some((c - dims / 2, dims)));
     g.set_coverage_r(far_coverage_voxels(vol, budget_bytes, layers) as f32);
     bevy::log::info!(
@@ -212,7 +226,7 @@ impl Default for Streaming {
       mount_count: 48,
       request_bytes: DEFAULT_REQUEST_BYTES,
       requests_load: true,
-      far_levels_max: 3,
+      far_levels_max: FAR_SCALES.len(),
       source: None,
       builtin: None,
       palette_applied: 0,
@@ -313,16 +327,17 @@ pub fn stream_chunks(p: StreamChunksParams) {
       continue;
     };
     let cam_c = (cam_world / scale / chunk as f32).floor().as_ivec3();
-    let (c, v_hy) = match content_y {
+    let (c, v_hy, d_y) = match content_y {
       Some((lo, hi)) => {
         let span = (chunk as f32 * scale).round() as i32;
         let lo_c = lo.div_euclid(span);
         let hi_c = (hi + span - 1).div_euclid(span);
         let rows = (hi_c - lo_c).max(1);
-        (IVec3::new(cam_c.x, lo_c + (rows - 1) / 2, cam_c.z), rows / 2 + 1)
+        (IVec3::new(cam_c.x, lo_c + rows / 2, cam_c.z), rows / 2 + 1, rows)
       }
-      None => (cam_c, FAR_PRELOAD_HY),
+      None => (cam_c, FAR_PRELOAD_HY, d.y),
     };
+    let d = IVec3::new(d.x, d_y, d.z);
     let want = c - d / 2;
     let moved = want != o;
     if moved {
@@ -449,6 +464,11 @@ pub fn stream_chunks(p: StreamChunksParams) {
       let scope = scopes[vol];
       let st = &mut vols[vol];
       let far_level = scene.volumes.list[vol].is_far_level();
+      let coarse_r = if content_y.is_some() && !far_level {
+        (scope.w_dims.x / 2).max(coarse_r)
+      } else {
+        coarse_r
+      };
       if !far_level && scene.volumes.list[vol].stream_window().is_none() {
         continue;
       }
@@ -1065,9 +1085,9 @@ pub(crate) const SEAM_MARGIN: i32 = 2;
 
 const FAR_PRELOAD_INNER: i32 = crate::mc::NEAR_COVER_CHUNKS / FAR_SCALES[0] - 2;
 
-const PRELOAD_DETAIL_CAP: Detail = Detail::FINE;
-
 const PRELOAD_FULL_CHUNKS: i32 = 8;
+
+const PRELOAD_FINE_CHUNKS: i32 = 16;
 
 const FAR_PRELOAD_OUTER: i32 = gate_render::brickmap::wire::CHUNK_INDEX_CAP as i32 / 2 - 1;
 const _: () = assert!(
@@ -1080,11 +1100,11 @@ const FAR_PRELOAD_HY: i32 = 8;
 const FAR_LEVELS: usize = FAR_SCALES.len();
 
 fn far_cap(vol: usize, cap: usize) -> usize {
-  const W: [u32; FAR_LEVELS] = [31, 25, 44];
+  const W: [u32; FAR_LEVELS] = [42, 21, 21, 16];
   (cap as u64 * W[(vol - 1).min(FAR_LEVELS - 1)] as u64 / 100) as usize
 }
 
-fn far_radius_ladder(cap: usize, layers: [i32; 3]) -> [(i32, i32); FAR_LEVELS] {
+fn far_radius_ladder(cap: usize, layers: [i32; 4]) -> [(i32, i32); FAR_LEVELS] {
   let mut out = [(0, 0); FAR_LEVELS];
   let mut r_in = FAR_PRELOAD_INNER;
   for k in 0..FAR_SCALES.len() {
@@ -1114,27 +1134,13 @@ fn plan_key(c: IVec3, center: IVec3, forward: Vec3) -> (i32, i32, i32, i32, i32)
 }
 
 fn preload_detail(c: IVec3, center: IVec3) -> Detail {
-  let d = detail_at((c - center).abs().max_element());
-  if (c - center).abs().max_element() <= PRELOAD_FULL_CHUNKS {
-    d
-  } else {
-    Detail(d.0.min(PRELOAD_DETAIL_CAP.0))
-  }
-}
-
-fn detail_at(dist_chunks: i32) -> Detail {
-  const CHUNKS_PER_GRAIN: f32 = 3.65;
-  let allowed = dist_chunks as f32 / CHUNKS_PER_GRAIN;
-  if allowed >= 256.0 {
-    Detail::CHUNK
-  } else if allowed >= 64.0 {
-    Detail::WIDE
-  } else if allowed >= 16.0 {
-    Detail::COARSE
-  } else if allowed >= 4.0 {
+  let dm = (c - center).abs().max_element();
+  if dm <= PRELOAD_FULL_CHUNKS {
+    Detail::FULL
+  } else if dm <= PRELOAD_FINE_CHUNKS {
     Detail::FINE
   } else {
-    Detail::FULL
+    Detail::COARSE
   }
 }
 
@@ -1260,7 +1266,7 @@ fn plan_generation_far(
   }
   let mut seen: std::collections::HashSet<IVec3> = out.iter().map(|(c, _)| *c).collect();
   let mut todo: Vec<IVec3> = Vec::new();
-  let outer = r_out.min(scope.w_dims.min_element() / 2);
+  let outer = r_out.min(scope.w_dims.x.min(scope.w_dims.z) / 2);
   let (lo2, hi2) = {
     let r = r_in.min(outer);
     (r * r, outer * outer)

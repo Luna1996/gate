@@ -61,7 +61,7 @@ const REQ_RESERVED: u32 = 1u;
 const REQ_REL_BITS: u32 = 6u;
 const REQ_LEVEL_KEEP: u32 = 1u;
 
-const GRID_VOLUMES: u32 = 4u;
+const GRID_VOLUMES: u32 = 5u;
 
 const USE_WORDS: u32 = 64u * 64u * 64u;
 const USE_TICK: u32 = 2u;
@@ -96,7 +96,7 @@ fn req_push(rel: vec3<u32>, level: u32, kind: u32, vol: u32) {
     | ((rel.z & 63u) << (REQ_REL_BITS * 2u))
     | ((level & 3u) << 18u)
     | ((kind & 1u) << 20u)
-    | ((vol & 3u) << 21u);
+    | ((vol & 7u) << 21u);
   atomicStore(&lod_req[REQ_BASE + (n % cap)], w);
 }
 
@@ -106,7 +106,7 @@ fn req_use(rel: vec3<u32>, vol: u32) {
     | ((rel.y & 63u) << REQ_REL_BITS)
     | ((rel.z & 63u) << (REQ_REL_BITS * 2u));
   let t = atomicAdd(&lod_req[USE_TICK], 1u);
-  atomicMax(&lod_req[USE_BASE + (vol & 3u) * USE_WORDS + i], t);
+  atomicMax(&lod_req[USE_BASE + (vol & 7u) * USE_WORDS + i], t);
 }
 
 fn leaf_lod_pal(b: Brick) -> u32 {
@@ -517,7 +517,7 @@ fn grid_hit(h: VoxelHit, ci: vec3<i32>,
 const SECONDARY_REACH_CHUNKS: f32 = 12.0;
 
 const OCC_SKIP: u32 = 0u;
-const OCC_WORDS: u32 = (64u * 64u * 64u) / 32u;
+const OCC_WORDS: u32 = (96u * 96u * 96u) / 32u;
 const OCC_VOLUMES: u32 = 1024u;
 
 fn trace_grid(g: Grid, origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f32, depth_cap: u32,
@@ -660,7 +660,7 @@ fn trace_grid(g: Grid, origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f32
     if (OCC_SKIP != 0u && vol < OCC_VOLUMES && REQ_ENABLE == 0u) {
       if (all(rg >= vec3<i32>(0)) && all(vec3<u32>(rg) < index_dims)) {
         let rgg = vec3<u32>(rg);
-        let gg = (rgg.x >> 2u) + (rgg.y >> 2u) * 16u + (rgg.z >> 2u) * 256u;
+        let gg = (rgg.x >> 2u) + (rgg.y >> 2u) * 24u + (rgg.z >> 2u) * 576u;
         let base = vol * OCC_WORDS + gg * 2u;
         group_empty = occ[base] == 0u && occ[base + 1u] == 0u;
       }

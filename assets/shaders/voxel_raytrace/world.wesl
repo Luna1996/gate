@@ -293,7 +293,7 @@ fn trace_near(origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f32, depth_c
 }
 
 fn trace_far(origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f32, depth_cap: u32,
-             req: u32, far: u32, jit: f32, origin_xz: f32, shell: ptr<function, f32>,
+             req: u32, far: u32, origin_rel: vec2<f32>, shell: ptr<function, f32>,
              best: ptr<function, SceneHit>, best_t: ptr<function, f32>,
              mc: ptr<function, MediumRay>, gap: ptr<function, f32>) {
   let far_base = inst_bvh[2u];
@@ -301,22 +301,26 @@ fn trace_far(origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f32, depth_ca
   let sampled = diag_ray(origin, dir);
   var iters: u32 = 0u;
   var traces: u32 = 0u;
+  let a = dot(dir.xz, dir.xz);
+  let b = dot(origin_rel, dir.xz);
+  let o2 = dot(origin_rel, origin_rel);
   for (var k: u32 = 0u; k < far_count; k = k + 1u) {
     iters = iters + 1u;
-    if (far == 0u && origin_xz < *shell) {
+    let sh = *shell;
+    let inside = o2 < sh * sh;
+    if (far == 0u && inside) {
       continue;
     }
     let gi = make_grid(inst_bvh[far_base + k]);
-    let shell_cap = level_cap(*shell * jit, dir);
     var t_lo = t_min;
-    if (req != 0u) {
-      t_lo = max(t_min, shell_cap);
-    } else if (origin_xz < *shell && (*best).uh.hit) {
-      t_lo = max(t_min, shell_cap);
+    if (inside) {
+      let r = sh;
+      let disc = max(b * b - a * (o2 - r * r), 0.0);
+      t_lo = max(t_min, (-b + sqrt(disc)) / max(a, 1e-12));
     }
     var t_hi = min(*best_t, t_cap);
     if (gi.coverage_r > 0.0) {
-      t_hi = min(t_hi, level_cap(gi.coverage_r * jit, dir));
+      t_hi = min(t_hi, level_cap(gi.coverage_r, dir));
     }
     if (t_lo >= t_hi) {
       *shell = max(*shell, coverage_r_of(gi));
@@ -344,13 +348,12 @@ fn trace_scene(g0: Grid, origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f
   var gap: f32 = 1.0e+30;
   var shell = coverage_r_of(g0);
   let cam_est = (g0.w_mn + g0.w_mx) * 0.5;
-  let origin_xz = length((origin - cam_est).xz);
+  let origin_rel = (origin - cam_est).xz;
   var best_t = 1e+30;
   var g0_cap = t_cap;
   if (g0.coverage_r > 0.0) {
     g0_cap = min(t_cap, level_cap(g0.coverage_r, dir));
   }
-  let jit = 1.0;
   var best = SceneHit(
     trace_grid(g0, origin, dir, g0_cap, t_min, depth_cap, false, req, &mc_off, &gap), 0u,
     g0.voxel_per_meter);
@@ -360,8 +363,8 @@ fn trace_scene(g0: Grid, origin: vec3<f32>, dir: vec3<f32>, t_cap: f32, t_min: f
     best.voxel_per_meter = g0.voxel_per_meter;
   }
   trace_near(origin, dir, t_cap, t_min, depth_cap, req, &best, &best_t, &mc_off, &gap);
-  trace_far(origin, dir, t_cap, t_min, depth_cap, req, far, jit, origin_xz, &shell, &best, &best_t,
-            &mc_off, &gap);
+  trace_far(origin, dir, t_cap, t_min, depth_cap, req, far, origin_rel, &shell, &best, &best_t,
+             &mc_off, &gap);
   return best;
 }
 

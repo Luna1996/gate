@@ -32,7 +32,7 @@ pub struct WaterSettings {
   pub absorption: f32,
   pub wave_amp: f32,
   pub wave_scale: f32,
-  pub sparkle: f32,
+  pub scatter: f32,
   pub shade_cell: f32,
   pub time: f32,
   pub pool: Option<WaterPool>,
@@ -47,7 +47,7 @@ impl Default for WaterSettings {
       absorption: 0.02,
       wave_amp: 0.06,
       wave_scale: 0.18,
-      sparkle: 2.0,
+      scatter: 0.1,
       shade_cell: 1.0,
       time: 0.0,
       pool: None,
@@ -69,7 +69,7 @@ impl WaterSettings {
     };
     WaterUniform {
       origin: Vec4::new(0.0, 0.0, 1.0, self.level),
-      params: Vec4::new(self.wave_amp, self.wave_scale, self.sparkle, self.time),
+      params: Vec4::new(self.wave_amp, self.wave_scale, self.scatter, self.time),
       color: Vec4::new(self.deep.x, self.deep.y, self.deep.z, self.absorption),
       flags: Vec4::new(
         if self.enabled { 1.0 } else { 0.0 },

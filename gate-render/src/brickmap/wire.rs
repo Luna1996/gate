@@ -8,7 +8,7 @@ pub const BRICK_FACTOR: i32 = 4;
 pub const MAX_LEVEL: u32 = 4;
 pub const NODE_FIXED_WORDS: usize = 3;
 
-pub const CHUNK_INDEX_CAP: usize = 64;
+pub const CHUNK_INDEX_CAP: usize = 96;
 pub const CHUNK_INDEX_WORDS: usize = CHUNK_INDEX_CAP * CHUNK_INDEX_CAP * CHUNK_INDEX_CAP;
 pub const TREE_BASE: usize = CHUNK_INDEX_WORDS;
 

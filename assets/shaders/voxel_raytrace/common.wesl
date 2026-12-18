@@ -2,7 +2,7 @@ import package::bindings::{b_palette, light_u, material_assets, mc_albedo, mc_sa
 
 const CHUNK_SIZE: u32 = 256u;
 const MAX_LEVEL: u32 = 4u;
-const NODE_FIXED_WORDS: u32 = 3u;    const CHUNK_INDEX_CAP: u32 = 64u;
+const NODE_FIXED_WORDS: u32 = 3u;    const CHUNK_INDEX_CAP: u32 = 96u;
 const INDEX_ENTRY_EMPTY: u32 = 0xFFFFFFFFu;
 const FLAGS_IS_PBR: u32 = 1u << 4u;
 const FLAGS_TRANSMISSIVE: u32 = 1u << 5u;

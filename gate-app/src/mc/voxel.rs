@@ -304,23 +304,6 @@ pub fn rep_of(cells: &[PaletteId]) -> Option<PaletteId> {
   tally.into_iter().max_by_key(|(id, n)| (*n, std::cmp::Reverse(id.0))).map(|(id, _)| id)
 }
 
-pub fn rep_of_surface(cells: &[PaletteId], per_layer: usize) -> Option<PaletteId> {
-  if per_layer == 0 {
-    return None;
-  }
-  debug_assert_eq!(cells.len() % per_layer, 0, "每层方块数必须整除总格数");
-  for y in (0..cells.len() / per_layer).rev() {
-    let layer = &cells[y * per_layer..(y + 1) * per_layer];
-    let solid = layer.iter().filter(|c| !c.is_air()).count();
-    if solid * 2 >= per_layer
-      && let Some(r) = rep_of(layer)
-    {
-      return Some(r);
-    }
-  }
-  rep_of(cells)
-}
-
 fn rotate(src: &[PaletteId; CELLS], r: Rot) -> [PaletteId; CELLS] {
   let step = |s: &[PaletteId; CELLS], f: fn(i32, i32, i32) -> (i32, i32, i32)| {
     let mut out = [PaletteId::AIR; CELLS];

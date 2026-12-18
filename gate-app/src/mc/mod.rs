@@ -5,7 +5,6 @@ pub mod material;
 pub mod model;
 pub mod pbr;
 pub mod source;
-pub mod summary;
 pub mod voxel;
 pub mod world;
 
@@ -28,7 +27,7 @@ pub fn content_y() -> (i32, i32) {
 
 pub const NEAR_COVER_CHUNKS: i32 = WINDOW_CHUNKS - SEAM_MARGIN;
 
-const WINDOW_CHUNKS: i32 = 32;
+const WINDOW_CHUNKS: i32 = 40;
 
 pub fn spawn_eye() -> Option<IVec3> {
   let paths = local::get().ok()?;
@@ -52,7 +51,13 @@ pub fn build(
   let chunk = gate_voxel::CHUNK_SIZE;
   let c = cam_eye.div_euclid(IVec3::splat(chunk));
   let win = WINDOW_CHUNKS;
-  grid.set_stream_window(Some((c - IVec3::splat(win), IVec3::splat(win * 2))));
+  let (lo, hi) = content_y();
+  let lo_c = lo.div_euclid(chunk);
+  let rows = ((hi + chunk - 1).div_euclid(chunk) - lo_c).max(1);
+  grid.set_stream_window(Some((
+    IVec3::new(c.x - win, lo_c, c.z - win),
+    IVec3::new(win * 2, rows, win * 2),
+  )));
   let cover = NEAR_COVER_CHUNKS;
   grid.set_coverage_r(cover as f32 * chunk as f32);
   grid.set_attach_far(true);

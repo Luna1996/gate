@@ -491,6 +491,7 @@ fn extract(
   scene: Option<Extract<Res<VoxelScene>>>,
   budget: Option<Extract<Res<UploadBudget>>>,
   main_pending: Option<Extract<Res<MainPending>>>,
+  device: Option<Res<RenderDevice>>,
   p: ExtractParams,
 ) {
   let ExtractParams { mut commands, mut mirror, mut resid, mut diag, mut split } = p;
@@ -656,10 +657,17 @@ fn extract(
     mirror.builder = None;
   }
   mirror.builder_budget = budget;
+  let page1_words = device.map(|d| (d.limits().max_storage_buffer_binding_size / 4) as usize);
   let builder =
     mirror.builder.get_or_insert_with(|| VolumesBuilder::new_unbuilt(volumes_ref, budget));
+  if let Some(w) = page1_words {
+    builder.set_page1_cap_words(w);
+  }
   if need_full || budget_changed {
     *builder = VolumesBuilder::build_full(volumes_ref, budget);
+    if let Some(w) = page1_words {
+      builder.set_page1_cap_words(w);
+    }
     pending_data.clear();
   } else {
     let quiet = !scene.edit_in_flight

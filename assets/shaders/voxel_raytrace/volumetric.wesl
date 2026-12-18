@@ -307,6 +307,28 @@ fn sky_primary(dir: vec3<f32>, sun_dir: vec3<f32>, sun_c: vec3<f32>) -> vec3<f32
                   + halo * max(fog_u_read.misc2.w, 0.0));
 }
 
+fn sky_diffuse(dir: vec3<f32>) -> vec3<f32> {
+  return sky_base(dir) + sky_scatter(dir);
+}
+
+fn cloud_reflect(dir: vec3<f32>, sun_dir: vec3<f32>, sun_c: vec3<f32>) -> vec4<f32> {
+  let fade = smoothstep(0.015, 0.10, dir.y);
+  if (fade <= 0.0) { return vec4<f32>(0.0); }
+  let vpm = max(grid_descs[0].voxel_per_meter, 1e-3);
+  let cam = view_u.cam_pos_voxel.xyz / vpm;
+  let base = CLOUD_LOW_BASE_M;
+  let top = CLOUD_LOW_TOP_M;
+  let t = (base + 0.22 * (top - base) - cam.y) / max(dir.y, 0.03);
+  let p = cam + dir * t;
+  let dens = cloud_density_raw(p, base, top, 0u, fog_u_read.misc3.z, fog_u_read.misc3.w, true);
+  let a = clamp(dens * 2.4, 0.0, 1.0) * fade;
+  if (a <= 0.002) { return vec4<f32>(0.0); }
+  let amb = sky_ambient(dir);
+  let sun = min(sun_c, vec3<f32>(6.0));
+  let lit = 0.45 + 0.55 * clamp(dens * 1.4, 0.0, 1.0);
+  let col = sun * (0.55 * lit) + amb * 0.45;
+  return vec4<f32>(col * a, a);
+}
 
 fn godray_pass_mask(gid: vec3<u32>) {
   let size = textureDimensions(fog_a_w);

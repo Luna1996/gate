@@ -1150,7 +1150,7 @@ fn report_lod_requests(p: LodReportParams) {
   let mut slot = (count.wrapping_sub(1) as usize) % REQ_CAP;
   for _ in 0..n {
     let w = words[REQ_BASE + slot];
-    let key = ((w >> 21) & 3) as usize * USE_WORDS + (w & 0x3_FFFF) as usize;
+    let key = ((w >> 21) & 7) as usize * USE_WORDS + (w & 0x3_FFFF) as usize;
     if counts[key] == 0 {
       touched.push(key as u32);
     }

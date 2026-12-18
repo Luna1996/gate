@@ -5,25 +5,28 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use glam::IVec3;
 use rayon::prelude::*;
 
-use super::summary::SOLID_MIN_PERMILLE;
-use super::voxel;
+const SOLID_MIN_PERMILLE: u32 = 16;
 use super::world::{self, SECTION_VOLUME, SECTIONS_PER_CHUNK, World};
 use gate_voxel::PaletteId;
 
 const MAGIC: &[u8; 8] = b"GATELOD1";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 pub const CELL: i32 = 16;
-pub const FINE_CELL: i32 = 4;
-const MAX_CELL_SECTIONS: usize = 64;
+pub const FINE_CELL: i32 = 2;
 const FINE_PER_AXIS: i32 = CELL / FINE_CELL;
 const FINE_TOTAL: usize = (FINE_PER_AXIS * FINE_PER_AXIS * FINE_PER_AXIS) as usize;
+const MID_CELL: i32 = 4;
+const MID_PER_AXIS: i32 = CELL / MID_CELL;
+const MID_TOTAL: usize = (MID_PER_AXIS * MID_PER_AXIS * MID_PER_AXIS) as usize;
+const COARSE_CELL: i32 = 8;
+const COARSE_PER_AXIS: i32 = CELL / COARSE_CELL;
+const COARSE_TOTAL: usize = (COARSE_PER_AXIS * COARSE_PER_AXIS * COARSE_PER_AXIS) as usize;
 const FINE_AIR: u16 = u16::MAX;
 const PROGRESS_COLS: usize = 4096;
 
-const FORMAT_TAG: u64 = 5;
+const FORMAT_TAG: u64 = 6;
 
 pub fn stamp(map_dir: &Path) -> u64 {
   let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -53,6 +56,10 @@ pub struct File {
   body: Vec<u8>,
   fine_offs: Vec<u32>,
   fine_body: Vec<u8>,
+  mid_offs: Vec<u32>,
+  mid_body: Vec<u8>,
+  coarse_offs: Vec<u32>,
+  coarse_body: Vec<u8>,
 }
 
 impl File {
@@ -63,9 +70,13 @@ impl File {
   pub fn heap_bytes(&self) -> usize {
     self.body.len()
       + self.fine_body.len()
+      + self.mid_body.len()
+      + self.coarse_body.len()
       + self.mask.len() * 2
       + self.offs.len() * 4
       + self.fine_offs.len() * 4
+      + self.mid_offs.len() * 4
+      + self.coarse_offs.len() * 4
       + self.names.iter().map(|n| n.len() + 24).sum::<usize>()
   }
 
@@ -114,28 +125,37 @@ impl File {
     }
     let fine_len = c.u32()? as usize;
     let fine_body = c.take(fine_len)?.to_vec();
-    let mut at = 0usize;
-    for (k, &off) in fine_offs.iter().enumerate() {
-      if off as usize != at {
-        return Err(format!("细格偏移 [{k}] = {off} ≠ 走到 {at}（区间不连续）"));
-      }
-      let mut cells = 0usize;
-      while cells < FINE_TOTAL {
-        if at + 3 > fine_body.len() {
-          return Err("细格区截断".into());
-        }
-        let run = fine_body[at + 2] as usize;
-        if run == 0 || cells + run > FINE_TOTAL {
-          return Err(format!("细格 RLE 长度非法：{run}（已 {cells}/{FINE_TOTAL}）"));
-        }
-        cells += run;
-        at += 3;
-      }
+    validate_rle(&fine_offs, &fine_body, FINE_TOTAL, "细格")?;
+    let mut mid_offs = Vec::with_capacity(want as usize);
+    for _ in 0..want {
+      mid_offs.push(c.u32()?);
     }
-    if at != fine_body.len() {
-      return Err(format!("细格区多出 {} B（掩码只推到 {at}）", fine_body.len() - at));
+    let mid_len = c.u32()? as usize;
+    let mid_body = c.take(mid_len)?.to_vec();
+    validate_rle(&mid_offs, &mid_body, MID_TOTAL, "中格")?;
+    let mut coarse_offs = Vec::with_capacity(want as usize);
+    for _ in 0..want {
+      coarse_offs.push(c.u32()?);
     }
-    Ok(Self { stamp, col_min, dims, sec_y, names, mask, offs, body, fine_offs, fine_body })
+    let coarse_len = c.u32()? as usize;
+    let coarse_body = c.take(coarse_len)?.to_vec();
+    validate_rle(&coarse_offs, &coarse_body, COARSE_TOTAL, "粗格")?;
+    Ok(Self {
+      stamp,
+      col_min,
+      dims,
+      sec_y,
+      names,
+      mask,
+      offs,
+      body,
+      fine_offs,
+      fine_body,
+      mid_offs,
+      mid_body,
+      coarse_offs,
+      coarse_body,
+    })
   }
 
   pub fn write(&self, path: &Path) -> Result<usize, String> {
@@ -166,6 +186,16 @@ impl File {
     }
     out.extend_from_slice(&(self.fine_body.len() as u32).to_le_bytes());
     out.extend_from_slice(&self.fine_body);
+    for o in &self.mid_offs {
+      out.extend_from_slice(&o.to_le_bytes());
+    }
+    out.extend_from_slice(&(self.mid_body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&self.mid_body);
+    for o in &self.coarse_offs {
+      out.extend_from_slice(&o.to_le_bytes());
+    }
+    out.extend_from_slice(&(self.coarse_body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&self.coarse_body);
     if let Some(dir) = path.parent()
       && let Err(e) = fs::create_dir_all(dir)
     {
@@ -174,6 +204,31 @@ impl File {
     fs::write(path, &out).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     Ok(out.len())
   }
+}
+
+fn validate_rle(offs: &[u32], body: &[u8], total: usize, tag: &str) -> Result<(), String> {
+  let mut at = 0usize;
+  for (k, &off) in offs.iter().enumerate() {
+    if off as usize != at {
+      return Err(format!("{tag}偏移 [{k}] = {off} ≠ 走到 {at}（区间不连续）"));
+    }
+    let mut cells = 0usize;
+    while cells < total {
+      if at + 3 > body.len() {
+        return Err(format!("{tag}区截断"));
+      }
+      let run = body[at + 2] as usize;
+      if run == 0 || cells + run > total {
+        return Err(format!("{tag} RLE 长度非法：{run}（已 {cells}/{total}）"));
+      }
+      cells += run;
+      at += 3;
+    }
+  }
+  if at != body.len() {
+    return Err(format!("{tag}区多出 {} B（偏移只推到 {at}）", body.len() - at));
+  }
+  Ok(())
 }
 
 struct Cursor<'a> {
@@ -240,14 +295,63 @@ impl View {
     self.f.mask.iter().map(|m| m.count_ones()).sum()
   }
 
-  pub fn supports(&self, cell_blocks: i32) -> bool {
-    cell_blocks == FINE_CELL
-      || cell_blocks == 2 * FINE_CELL
-      || (cell_blocks >= CELL && cell_blocks % CELL == 0)
-  }
-
   pub fn find_rep(&self, pred: impl Fn(&str) -> bool) -> Option<PaletteId> {
     self.f.names.iter().position(|n| pred(n)).and_then(|i| self.rep.get(i).copied().flatten())
+  }
+
+  pub fn decode(&self, bx: i32, by: i32, bz: i32, level: u8, out: &mut [PaletteId; 512]) -> usize {
+    let ix = bx - self.f.col_min.0;
+    let iz = bz - self.f.col_min.1;
+    if ix < 0
+      || iz < 0
+      || ix >= self.f.dims.0
+      || iz >= self.f.dims.1
+      || by < 0
+      || by >= self.f.sec_y
+    {
+      return 0;
+    }
+    let col = (iz * self.f.dims.0 + ix) as usize;
+    let mask = self.f.mask[col];
+    if mask & (1u16 << by) == 0 {
+      return 0;
+    }
+    let k = (mask & ((1u16 << by) - 1)).count_ones() as usize;
+    let gidx = self.f.col_off(col) / 4 + k;
+    let (axis, offsets, body) = match level {
+      0 => (FINE_PER_AXIS as usize, &self.f.fine_offs, &self.f.fine_body),
+      1 => (MID_PER_AXIS as usize, &self.f.mid_offs, &self.f.mid_body),
+      2 => (COARSE_PER_AXIS as usize, &self.f.coarse_offs, &self.f.coarse_body),
+      _ => {
+        let rep = u16::from_le_bytes([self.f.body[gidx * 4], self.f.body[gidx * 4 + 1]]);
+        out[0] = self.map_name(rep);
+        return 1;
+      }
+    };
+    let total = axis * axis * axis;
+    let Some(&start) = offsets.get(gidx) else { return 0 };
+    let mut at = start as usize;
+    let mut pos = 0usize;
+    while pos < total {
+      if at + 3 > body.len() {
+        break;
+      }
+      let name = u16::from_le_bytes([body[at], body[at + 1]]);
+      let run = body[at + 2] as usize;
+      let id = self.map_name(name);
+      let end = (pos + run).min(total);
+      out[pos..end].fill(id);
+      pos = end;
+      at += 3;
+    }
+    total
+  }
+
+  fn map_name(&self, name: u16) -> PaletteId {
+    if name == FINE_AIR {
+      return PaletteId::AIR;
+    }
+    self.rep.get(name as usize).copied().flatten().unwrap_or(PaletteId::AIR)
   }
 
   pub fn top_mode(&mut self, rep: PaletteId) -> Option<(i32, i32, i32)> {
@@ -375,102 +479,6 @@ impl View {
     }
     None
   }
-
-  fn entry(&self, cx: i32, y: i32, cz: i32) -> Option<(usize, usize, usize)> {
-    if !(0..self.f.sec_y).contains(&y) {
-      return None;
-    }
-    let (ix, iz) = (cx - self.f.col_min.0, cz - self.f.col_min.1);
-    if ix < 0 || iz < 0 || ix >= self.f.dims.0 || iz >= self.f.dims.1 {
-      return None;
-    }
-    let col = (iz * self.f.dims.0 + ix) as usize;
-    let mask = self.f.mask[col];
-    if mask & (1 << y) == 0 {
-      return None;
-    }
-    let k = (mask & ((1u16 << y) - 1)).count_ones() as usize;
-    Some((col, k, self.f.col_off(col) / 4 + k))
-  }
-
-  fn section(&self, cx: i32, y: i32, cz: i32) -> Option<(PaletteId, u32)> {
-    let (col, k, _) = self.entry(cx, y, cz)?;
-    let off = self.f.col_off(col) + k * 4;
-    let name = u16::from_le_bytes([self.f.body[off], self.f.body[off + 1]]) as usize;
-    let solid = u16::from_le_bytes([self.f.body[off + 2], self.f.body[off + 3]]) as u32;
-    self.rep.get(name).copied().flatten().map(|r| (r, solid))
-  }
-
-  fn fine(&self, k_global: usize, l: usize) -> Option<PaletteId> {
-    let mut at = *self.f.fine_offs.get(k_global)? as usize;
-    let mut seen = 0usize;
-    loop {
-      let name = u16::from_le_bytes([self.f.fine_body[at], self.f.fine_body[at + 1]]);
-      let run = self.f.fine_body[at + 2] as usize;
-      if l < seen + run {
-        if name == FINE_AIR {
-          return None;
-        }
-        return self.rep.get(name as usize).copied().flatten();
-      }
-      seen += run;
-      at += 3;
-    }
-  }
-
-  pub fn cell(&self, cell: IVec3, cell_blocks: i32) -> Option<PaletteId> {
-    if cell_blocks == FINE_CELL {
-      let sec = cell.div_euclid(IVec3::splat(CELL));
-      let (_, _, k) = self.entry(sec.x, sec.y, sec.z)?;
-      let l = cell.rem_euclid(IVec3::splat(CELL)) / FINE_CELL;
-      let idx = (l.x + FINE_PER_AXIS * l.z + FINE_PER_AXIS * FINE_PER_AXIS * l.y) as usize;
-      return self.fine(k, idx);
-    }
-    if cell_blocks == 2 * FINE_CELL {
-      let sec = cell.div_euclid(IVec3::splat(CELL));
-      let (_, _, k) = self.entry(sec.x, sec.y, sec.z)?;
-      let l = cell.rem_euclid(IVec3::splat(CELL)) / FINE_CELL;
-      let mut reps = [PaletteId::AIR; 8];
-      let mut i = 0usize;
-      for dy in 0..2 {
-        for dz in 0..2 {
-          for dx in 0..2 {
-            let idx =
-              (l.x + dx) + FINE_PER_AXIS * (l.z + dz) + FINE_PER_AXIS * FINE_PER_AXIS * (l.y + dy);
-            reps[i] = self.fine(k, idx as usize).unwrap_or(PaletteId::AIR);
-            i += 1;
-          }
-        }
-      }
-      return voxel::rep_of_surface(&reps, 4);
-    }
-    let n = cell_blocks / CELL;
-    if n <= 0 {
-      return None;
-    }
-    let base = cell.div_euclid(IVec3::splat(CELL));
-    if n == 1 {
-      let (rep, _) = self.section(base.x, base.y, base.z)?;
-      return Some(rep);
-    }
-    let per_layer = (n * n) as usize;
-    debug_assert!(
-      (n * n * n) as usize <= MAX_CELL_SECTIONS,
-      "一格的节数 {n}³ 超过栈缓冲上限 —— `FAR_SCALES` 是不是加了更大的级？"
-    );
-    let mut reps = [PaletteId::AIR; MAX_CELL_SECTIONS];
-    let mut len = 0usize;
-    for dy in 0..n {
-      for dz in 0..n {
-        for dx in 0..n {
-          reps[len] =
-            self.section(base.x + dx, base.y + dy, base.z + dz).map_or(PaletteId::AIR, |(r, _)| r);
-          len += 1;
-        }
-      }
-    }
-    voxel::rep_of_surface(&reps[..len], per_layer)
-  }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -526,6 +534,10 @@ pub fn build(
   let mut body: Vec<u8> = Vec::new();
   let mut fine_offs: Vec<u32> = Vec::new();
   let mut fine_body: Vec<u8> = Vec::new();
+  let mut mid_offs: Vec<u32> = Vec::new();
+  let mut mid_body: Vec<u8> = Vec::new();
+  let mut coarse_offs: Vec<u32> = Vec::new();
+  let mut coarse_body: Vec<u8> = Vec::new();
   let mut sections = 0usize;
   for col in &per_col {
     let mut m = 0u16;
@@ -545,6 +557,16 @@ pub fn build(
           fine_body.extend_from_slice(&name.to_le_bytes());
           fine_body.push(len);
         }
+        mid_offs.push(mid_body.len() as u32);
+        for &(name, len) in &it.mid {
+          mid_body.extend_from_slice(&name.to_le_bytes());
+          mid_body.push(len);
+        }
+        coarse_offs.push(coarse_body.len() as u32);
+        for &(name, len) in &it.coarse {
+          coarse_body.extend_from_slice(&name.to_le_bytes());
+          coarse_body.push(len);
+        }
         sections += 1;
       }
     }
@@ -560,6 +582,10 @@ pub fn build(
     body,
     fine_offs,
     fine_body,
+    mid_offs,
+    mid_body,
+    coarse_offs,
+    coarse_body,
   };
   let bytes = f.write(out)?;
   let stats = BuildStats { cols, sections, bytes, secs: t0.elapsed().as_secs_f64() };
@@ -598,6 +624,8 @@ struct SecCol {
   rep: u16,
   solid: u16,
   fine: Vec<(u16, u8)>,
+  mid: Vec<(u16, u8)>,
+  coarse: Vec<(u16, u8)>,
 }
 
 fn column(world: &World, names: &Mutex<Interner>, cx: i32, cz: i32) -> Option<Vec<SecCol>> {
@@ -617,31 +645,13 @@ fn column(world: &World, names: &Mutex<Interner>, cx: i32, cz: i32) -> Option<Ve
         .collect()
     };
     let fine = fine_cells(&ids, &buf, &mut counts);
-    let mut cells = [FINE_AIR; FINE_TOTAL];
-    {
-      let mut i = 0usize;
-      for &(name, len) in &fine {
-        for _ in 0..len {
-          cells[i] = name;
-          i += 1;
-        }
-      }
-      debug_assert_eq!(i, FINE_TOTAL, "细格 RLE 的长度和必须恰好是 64");
-    }
-    let layer_len = (FINE_PER_AXIS * FINE_PER_AXIS) as usize;
-    let mut rep = FINE_AIR;
-    for ly in (0..FINE_PER_AXIS as usize).rev() {
-      let layer = &cells[ly * layer_len..(ly + 1) * layer_len];
-      let occupied = layer.iter().filter(|&&n| n != FINE_AIR).count();
-      if occupied * 2 < layer_len {
-        continue;
-      }
-      rep = majority_name(layer);
-      break;
-    }
-    if rep == FINE_AIR {
-      rep = majority_name(&cells);
-    }
+    let cells = expand(&fine, FINE_TOTAL);
+    let mid_cells = downsample(&cells, FINE_PER_AXIS, MID_PER_AXIS);
+    let mid = rle(&mid_cells);
+    let coarse_cells = downsample(&mid_cells, MID_PER_AXIS, COARSE_PER_AXIS);
+    let coarse = rle(&coarse_cells);
+    let full = downsample(&coarse_cells, COARSE_PER_AXIS, 1);
+    let rep = full[0];
     let solid = buf
       .iter()
       .filter(|&&pi| sec.palette.get(pi as usize).is_some_and(|st| !world::is_air(&st.name)))
@@ -650,7 +660,7 @@ fn column(world: &World, names: &Mutex<Interner>, cx: i32, cz: i32) -> Option<Ve
     if !fine_any && solid as u32 * 1000 < SOLID_MIN_PERMILLE * SECTION_VOLUME as u32 {
       continue;
     }
-    out.push(SecCol { y: y as u8, rep, solid, fine });
+    out.push(SecCol { y: y as u8, rep, solid, fine, mid, coarse });
   }
   (!out.is_empty()).then_some(out)
 }
@@ -668,49 +678,37 @@ fn majority(counts: &[u32]) -> Option<(u32, usize)> {
   best
 }
 
-fn majority_name(cells: &[u16]) -> u16 {
-  let (mut best, mut best_n) = (FINE_AIR, 0usize);
-  for &n in cells.iter().filter(|&&n| n != FINE_AIR) {
-    let c = cells.iter().filter(|&&m| m == n).count();
-    if c > best_n || (c == best_n && n < best) {
-      best_n = c;
-      best = n;
-    }
-  }
-  best
-}
-
 fn fine_cells(ids: &[u16], buf: &[u16], tally: &mut Vec<u32>) -> Vec<(u16, u8)> {
   let pi_at =
     |bx: i32, by: i32, bz: i32| -> usize { buf[(by * 256 + bz * 16 + bx) as usize] as usize };
   let solid_at = |pi: usize| ids.get(pi).is_some_and(|&id| id != FINE_AIR);
-  let mut runs: Vec<(u16, u8)> = Vec::with_capacity(8);
+  let mut runs: Vec<(u16, u8)> = Vec::with_capacity(32);
   for gy in 0..FINE_PER_AXIS {
     for gz in 0..FINE_PER_AXIS {
       for gx in 0..FINE_PER_AXIS {
         let mut solid = 0u32;
-        for y in 0..4 {
-          for z in 0..4 {
-            for x in 0..4 {
-              if solid_at(pi_at(gx * 4 + x, gy * 4 + y, gz * 4 + z)) {
+        for y in 0..FINE_CELL {
+          for z in 0..FINE_CELL {
+            for x in 0..FINE_CELL {
+              if solid_at(pi_at(gx * FINE_CELL + x, gy * FINE_CELL + y, gz * FINE_CELL + z)) {
                 solid += 1;
               }
             }
           }
         }
         let mut rep = FINE_AIR;
-        if solid * 1000 >= SOLID_MIN_PERMILLE * 64 {
+        if solid > 0 {
           let mut top: Option<i32> = None;
-          for y in (0..4).rev() {
+          for y in (0..FINE_CELL).rev() {
             let mut n = 0u32;
-            for z in 0..4 {
-              for x in 0..4 {
-                if solid_at(pi_at(gx * 4 + x, gy * 4 + y, gz * 4 + z)) {
+            for z in 0..FINE_CELL {
+              for x in 0..FINE_CELL {
+                if solid_at(pi_at(gx * FINE_CELL + x, gy * FINE_CELL + y, gz * FINE_CELL + z)) {
                   n += 1;
                 }
               }
             }
-            if n * 2 >= 16 {
+            if n * 2 >= (FINE_CELL * FINE_CELL) as u32 {
               top = Some(y);
               break;
             }
@@ -719,9 +717,9 @@ fn fine_cells(ids: &[u16], buf: &[u16], tally: &mut Vec<u32>) -> Vec<(u16, u8)> 
           tally.resize(ids.len(), 0);
           match top {
             Some(y) => {
-              for z in 0..4 {
-                for x in 0..4 {
-                  let pi = pi_at(gx * 4 + x, gy * 4 + y, gz * 4 + z);
+              for z in 0..FINE_CELL {
+                for x in 0..FINE_CELL {
+                  let pi = pi_at(gx * FINE_CELL + x, gy * FINE_CELL + y, gz * FINE_CELL + z);
                   if solid_at(pi) {
                     tally[pi] += 1;
                   }
@@ -729,10 +727,10 @@ fn fine_cells(ids: &[u16], buf: &[u16], tally: &mut Vec<u32>) -> Vec<(u16, u8)> 
               }
             }
             None => {
-              for y in 0..4 {
-                for z in 0..4 {
-                  for x in 0..4 {
-                    let pi = pi_at(gx * 4 + x, gy * 4 + y, gz * 4 + z);
+              for y in 0..FINE_CELL {
+                for z in 0..FINE_CELL {
+                  for x in 0..FINE_CELL {
+                    let pi = pi_at(gx * FINE_CELL + x, gy * FINE_CELL + y, gz * FINE_CELL + z);
                     if solid_at(pi) {
                       tally[pi] += 1;
                     }
@@ -752,6 +750,72 @@ fn fine_cells(ids: &[u16], buf: &[u16], tally: &mut Vec<u32>) -> Vec<(u16, u8)> 
   }
   debug_assert_eq!(runs.iter().map(|&(_, l)| l as usize).sum::<usize>(), FINE_TOTAL);
   runs
+}
+
+fn expand(runs: &[(u16, u8)], total: usize) -> Vec<u16> {
+  let mut out = Vec::with_capacity(total);
+  for &(name, len) in runs {
+    for _ in 0..len {
+      out.push(name);
+    }
+  }
+  out
+}
+
+fn rle(cells: &[u16]) -> Vec<(u16, u8)> {
+  let mut runs: Vec<(u16, u8)> = Vec::new();
+  for &name in cells {
+    match runs.last_mut() {
+      Some((n, len)) if *n == name && *len < u8::MAX => *len += 1,
+      _ => runs.push((name, 1)),
+    }
+  }
+  runs
+}
+
+fn downsample(src: &[u16], src_axis: i32, dst_axis: i32) -> Vec<u16> {
+  let sa = src_axis as usize;
+  let da = dst_axis as usize;
+  let mut out = vec![FINE_AIR; da * da * da];
+  for y in 0..da {
+    for z in 0..da {
+      for x in 0..da {
+        let mut vals = [FINE_AIR; 8];
+        let mut n = 0usize;
+        for dy in 0..2 {
+          for dz in 0..2 {
+            for dx in 0..2 {
+              let v = src[(x * 2 + dx) + sa * ((z * 2 + dz) + sa * (y * 2 + dy))];
+              if v != FINE_AIR {
+                vals[n] = v;
+                n += 1;
+              }
+            }
+          }
+        }
+        if n == 0 {
+          continue;
+        }
+        let mut best = vals[0];
+        let mut bestc = 0usize;
+        for i in 0..n {
+          let v = vals[i];
+          let mut c = 0usize;
+          for &w in &vals[..n] {
+            if w == v {
+              c += 1;
+            }
+          }
+          if c > bestc || (c == bestc && v < best) {
+            bestc = c;
+            best = v;
+          }
+        }
+        out[x + da * (z + da * y)] = best;
+      }
+    }
+  }
+  out
 }
 
 #[derive(Default)]

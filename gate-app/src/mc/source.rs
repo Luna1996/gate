@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use gate_voxel::{ChunkCoord, ChunkSource, ChunkTree, Detail, PaletteEntry, PaletteId};
@@ -9,15 +9,19 @@ use glam::IVec3;
 use super::assets::Assets;
 use super::lod;
 use super::material::Pool;
-use super::summary::{self, Summary};
 use super::voxel::{self, BlockPlan, Fill, PbrMap};
 use super::world::{self, BlockState, World};
 use crate::infinite_cubes::{FAR_GRAIN, FAR_SCALES};
 
 const SEC: i32 = 16;
+const FAR_CELLS: i32 = 64;
 
 fn cell_blocks_of(scale: i32) -> i32 {
   FAR_GRAIN * scale / super::VOXELS_PER_BLOCK
+}
+
+fn water_fills(y0: i32, level: i32, cell_blocks: i32) -> bool {
+  (level - y0) * 2 >= cell_blocks
 }
 
 pub struct McCity {
@@ -26,11 +30,9 @@ pub struct McCity {
   pool: Arc<Pool>,
   pbr: Arc<PbrMap>,
   plans: Mutex<HashMap<String, Option<Arc<BlockPlan>>>>,
-  summary: Summary,
   lod: lod::Cell,
   water: Mutex<Option<(PaletteId, i32)>>,
   produced: Mutex<usize>,
-  far_log: AtomicU8,
 }
 
 impl McCity {
@@ -41,11 +43,9 @@ impl McCity {
       pool,
       pbr,
       plans: Mutex::new(HashMap::new()),
-      summary: Summary::new(),
       lod: Arc::new(std::sync::RwLock::new(None)),
       water: Mutex::new(None),
       produced: Mutex::new(0),
-      far_log: AtomicU8::new(0),
     }
   }
 
@@ -67,136 +67,84 @@ impl McCity {
     self.water.lock().unwrap_or_else(|e| e.into_inner()).map(|(w, _)| w)
   }
 
-  fn produce_far(&self, coord: ChunkCoord, scale: i32) -> Option<ChunkTree> {
+  fn produce_far(&self, coord: ChunkCoord, level: usize) -> Option<ChunkTree> {
+    let lod = self.lod()?;
+    let scale = *FAR_SCALES.get(level - 1)?;
     let cell_blocks = cell_blocks_of(scale);
-    let water = *self.water.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(view) = self.lod().filter(|v| v.supports(cell_blocks)) {
-      let water_top = |x: i32, z: i32| water.and_then(|_| view.water_level(x, z, cell_blocks));
-      return self.far_tree(
-        coord,
-        cell_blocks,
-        water,
-        water_top,
-        |cell| view.cell(cell, cell_blocks),
-        |cell| view.cell(cell, 4),
-      );
+    let secs = FAR_CELLS * cell_blocks / SEC;
+    let cpsec = SEC / cell_blocks;
+    let origin = coord.0 * FAR_CELLS * cell_blocks;
+    let water = self.water_palette();
+    let mut levels: Vec<Option<i32>> = Vec::new();
+    if water.is_some() {
+      levels.reserve((FAR_CELLS * FAR_CELLS) as usize);
+      for kz in 0..FAR_CELLS {
+        for kx in 0..FAR_CELLS {
+          levels.push(lod.water_level(
+            origin.x + kx * cell_blocks,
+            origin.z + kz * cell_blocks,
+            cell_blocks,
+          ));
+        }
+      }
     }
-    let water_top = |_: i32, _: i32| None;
-    let summary = &self.summary;
-    self.far_tree(
-      coord,
-      cell_blocks,
-      water,
-      water_top,
-      |cell| summary.cell(self, cell, cell_blocks),
-      |cell| summary.cell(self, cell, 4),
-    )
-  }
-
-  fn far_tree(
-    &self,
-    coord: ChunkCoord,
-    cell_blocks: i32,
-    water: Option<(PaletteId, i32)>,
-    water_top: impl Fn(i32, i32) -> Option<i32>,
-    cell: impl Fn(IVec3) -> Option<PaletteId>,
-    fine: impl Fn(IVec3) -> Option<PaletteId>,
-  ) -> Option<ChunkTree> {
-    let cells = gate_voxel::CHUNK_SIZE / FAR_GRAIN;
-    let origin = coord.0 * cells * cell_blocks;
     let mut tree = ChunkTree::empty();
-    let wrep = water.map(|(w, _)| w);
-    let sub = if cell_blocks == 8 { 2 } else { 4 };
-    let n = cell_blocks / sub;
-    let extent = sub * 16 / cell_blocks;
-    let mut n_idw = 0usize;
-    let mut n_wt = 0usize;
-    let mut n_fill = 0usize;
-    let (mut lv_min, mut lv_max) = (i32::MAX, i32::MIN);
-    for kz in 0..cells {
-      for ky in 0..cells {
-        for kx in 0..cells {
-          let c = origin + IVec3::new(kx, ky, kz) * cell_blocks;
-          let Some(id) = cell(c) else { continue };
-          let wt = water_top(c.x, c.z);
-          if water.is_some() {
-            if Some(id) == wrep {
-              n_idw += 1;
-            }
-            if wt.is_some() {
-              n_wt += 1;
-            }
+    let mut buf = [PaletteId::AIR; 512];
+    for sz in 0..secs {
+      for sx in 0..secs {
+        let wx0 = origin.x + sx * SEC;
+        let wz0 = origin.z + sz * SEC;
+        for sy in 0..secs {
+          let n =
+            lod.decode(wx0 / SEC, origin.y / SEC + sy, wz0 / SEC, (level - 1) as u8, &mut buf);
+          if n == 0 {
+            continue;
           }
-          if let Some((w, fallback)) = water
-            && (id == w || wt.is_some())
-          {
-            let level = wt.unwrap_or(fallback);
-            n_fill += 1;
-            lv_min = lv_min.min(level);
-            lv_max = lv_max.max(level);
-            fill_water(&mut tree, [kx, ky, kz], cell_blocks, c.y, level, w);
-            let below =
-              if ky > 0 { cell(origin + IVec3::new(kx, ky - 1, kz) * cell_blocks) } else { None };
-            if ky == 0 || below.is_some_and(|b| Some(b) != wrep) {
-              for sz in 0..n {
-                for sx in 0..n {
-                  let fx = (c.x + sx * sub).div_euclid(4) * 4;
-                  let fz = (c.z + sz * sub).div_euclid(4) * 4;
-                  let Some(fid) = fine(IVec3::new(fx, c.y, fz)) else { continue };
-                  if Some(fid) == wrep {
-                    continue;
+          for ly in 0..cpsec {
+            let y0 = origin.y + (sy * cpsec + ly) * cell_blocks;
+            for lz in 0..cpsec {
+              for lx in 0..cpsec {
+                let id = buf[(lx + cpsec * (lz + cpsec * ly)) as usize];
+                let kx = sx * cpsec + lx;
+                let ky = sy * cpsec + ly;
+                let kz = sz * cpsec + lz;
+                let at = (kx + FAR_CELLS * kz) as usize;
+                if id.is_air() {
+                  if let Some(w) = water
+                    && let Some(l) = levels[at]
+                    && water_fills(y0, l, cell_blocks)
+                  {
+                    tree.fill_brick([kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN], FAR_GRAIN, w);
                   }
-                  tree.fill_brick(
-                    [kx * FAR_GRAIN + sx * extent, ky * FAR_GRAIN, kz * FAR_GRAIN + sz * extent],
-                    extent,
-                    fid,
-                  );
+                  continue;
                 }
-              }
-            }
-          } else {
-            tree.fill_brick([kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN], FAR_GRAIN, id);
-            let above = if ky + 1 < cells {
-              cell(origin + IVec3::new(kx, ky + 1, kz) * cell_blocks)
-            } else {
-              None
-            };
-            if above.is_some_and(|a| Some(a) == wrep) {
-              let fy = c.y + cell_blocks - 4;
-              let y_far = ky * FAR_GRAIN + (cell_blocks - 4) * 16 / cell_blocks;
-              for sz in 0..n {
-                for sx in 0..n {
-                  let fx = (c.x + sx * sub).div_euclid(4) * 4;
-                  let fz = (c.z + sz * sub).div_euclid(4) * 4;
-                  let Some(fid) = fine(IVec3::new(fx, fy, fz)) else { continue };
-                  if Some(fid) == wrep {
-                    continue;
+                if water == Some(id) {
+                  match levels[at] {
+                    Some(l) => {
+                      if water_fills(y0, l, cell_blocks) {
+                        tree.fill_brick(
+                          [kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN],
+                          FAR_GRAIN,
+                          id,
+                        );
+                      }
+                    }
+                    None => {
+                      tree.fill_brick(
+                        [kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN],
+                        FAR_GRAIN,
+                        id,
+                      );
+                    }
                   }
-                  tree.fill_brick(
-                    [kx * FAR_GRAIN + sx * extent, y_far, kz * FAR_GRAIN + sz * extent],
-                    extent,
-                    fid,
-                  );
+                  continue;
                 }
+                tree.fill_brick([kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN], FAR_GRAIN, id);
               }
             }
           }
         }
       }
-    }
-    let bit = 1u8
-      << (if cell_blocks >= 16 {
-        2
-      } else if cell_blocks >= 8 {
-        1
-      } else {
-        0
-      });
-    if water.is_some() && self.far_log.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-      bevy::log::debug!(
-        "FAR water cb={cell_blocks} cells={} idw={n_idw} wt={n_wt} fill={n_fill} lv={lv_min}..{lv_max}",
-        cells * cells * cells
-      );
     }
     (!tree.is_empty()).then_some(tree)
   }
@@ -213,7 +161,7 @@ impl McCity {
       .and_then(|w| view.top_mode(w).map(|(h, lo, hi)| (w, h, lo, hi)));
     *self.water.lock().unwrap_or_else(|e| e.into_inner()) = water.map(|(w, h, _, _)| (w, h));
     bevy::log::info!(
-      "LOD 装载：{} 列 {} 节、{} KB、名字 {} 个（{} 个没认领到槽 ⇒ 那些节算空）；远场改走 LOD 细格；水面 {} block（{}..{}）",
+      "LOD 装载：{} 列 {} 节、{} KB、名字 {} 个（{} 个没认领到槽 ⇒ 那些节算空）；远场水面查表；水面 {} block（{}..{}）",
       view.cols(),
       view.sections(),
       view.heap_bytes() / 1024,
@@ -238,31 +186,6 @@ impl McCity {
   }
 }
 
-impl summary::SectionReps for McCity {
-  fn section_reps(&self, sec: IVec3) -> Option<Box<[PaletteId; world::SECTION_VOLUME]>> {
-    if !(0..world::SECTIONS_PER_CHUNK).contains(&sec.y) {
-      return None;
-    }
-    let chunk = self.world.chunk(sec.x, sec.z)?;
-    let layer = chunk.section(sec.y)?;
-    if layer.is_empty_layer() {
-      return None;
-    }
-    let plans: Vec<Option<Arc<BlockPlan>>> =
-      layer.palette.iter().map(|s| self.plan_for(s)).collect();
-    if plans.iter().all(Option::is_none) {
-      return None;
-    }
-    let mut states = Vec::new();
-    layer.unpack_into(&mut states);
-    let mut out = Box::new([PaletteId::AIR; world::SECTION_VOLUME]);
-    for (i, &pi) in states.iter().enumerate() {
-      out[i] = plans.get(pi as usize).and_then(|p| p.as_ref()).map_or(PaletteId::AIR, |p| p.rep);
-    }
-    Some(out)
-  }
-}
-
 impl ChunkSource for McCity {
   fn content_y_range(&self) -> Option<(i32, i32)> {
     Some(super::content_y())
@@ -276,7 +199,7 @@ impl ChunkSource for McCity {
     _scratch: &mut gate_voxel::VolumeGrid,
   ) -> Option<ChunkTree> {
     if vol > 0 {
-      return FAR_SCALES.get(vol - 1).and_then(|&scale| self.produce_far(coord, scale));
+      return self.produce_far(coord, vol);
     }
     let (cx, sy, cz) = (coord.0.x, coord.0.y, coord.0.z);
     if !(0..world::SECTIONS_PER_CHUNK).contains(&sy) {
@@ -348,42 +271,6 @@ impl ChunkSource for McCity {
 
 fn block_origin(i: usize) -> IVec3 {
   IVec3::new((i % 16) as i32, (i / 256) as i32, ((i / 16) % 16) as i32) * SEC
-}
-
-fn fill_water(
-  tree: &mut ChunkTree,
-  cell: [i32; 3],
-  cell_blocks: i32,
-  y0: i32,
-  level: i32,
-  id: PaletteId,
-) {
-  let [kx, ky, kz] = cell;
-  if y0 + cell_blocks <= level {
-    tree.fill_brick([kx * FAR_GRAIN, ky * FAR_GRAIN, kz * FAR_GRAIN], FAR_GRAIN, id);
-    return;
-  }
-  if y0 >= level {
-    return;
-  }
-  let vox_per_block = 16 / cell_blocks;
-  let layer = if vox_per_block == 2 { 2 } else { 4 };
-  let extent = layer * vox_per_block;
-  let h = level - y0;
-  let mut i = 0;
-  while i < h {
-    let y_far = ky * FAR_GRAIN + i * vox_per_block;
-    let mut z = 0;
-    while z < FAR_GRAIN {
-      let mut x = 0;
-      while x < FAR_GRAIN {
-        tree.fill_brick([kx * FAR_GRAIN + x, y_far, kz * FAR_GRAIN + z], extent, id);
-        x += extent;
-      }
-      z += extent;
-    }
-    i += layer;
-  }
 }
 
 fn apply(tree: &mut ChunkTree, org: IVec3, f: &Fill) {

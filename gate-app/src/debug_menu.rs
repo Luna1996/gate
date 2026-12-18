@@ -902,7 +902,8 @@ fn register_callbacks(world: &mut World) {
           stream.request_bytes = (v.round().max(0.0) as usize) * 1024 * 1024;
         }
         (WORLD_FAR_LEVELS_PATH, MenuAction::Value(v)) => {
-          stream.far_levels_max = v.round().clamp(0.0, 3.0) as usize;
+          stream.far_levels_max =
+            v.round().clamp(0.0, crate::infinite_cubes::FAR_SCALES.len() as f32) as usize;
           info!("远场级上限 → L{}", stream.far_levels_max);
         }
         (WORLD_VOL_TINT_PATH, MenuAction::Toggle(on)) => {
