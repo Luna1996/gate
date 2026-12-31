@@ -1474,8 +1474,12 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     bevy::log::info_once!("DDA prepare: GpuImage not ready");
     return;
   };
+  let deco_size = dlss_frame
+    .as_ref()
+    .filter(|f| f.active && f.out_size.x > 0 && f.out_size.y > 0)
+    .map_or(scale.size, |f| f.out_size);
   deco.ensure_pipeline(&render_device, wgpu::TextureFormat::Rgba16Float);
-  deco.ensure_target(&render_device, scale.size.x, scale.size.y);
+  deco.ensure_target(&render_device, deco_size.x, deco_size.y);
 
   let mut u = UniformBuffer::from(*view_uniform);
   u.write_buffer(&render_device, &queue);
@@ -2291,7 +2295,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
         view_uniform.cam_pos_voxel.z,
         view_uniform.wind.w,
       ],
-      screen: [scale.size.x as f32, scale.size.y as f32, deco.count as f32, deco.tile_count as f32],
+      screen: [deco_size.x as f32, deco_size.y as f32, deco.count as f32, deco.tile_count as f32],
       sun: [0.392, 0.737, 0.552, 0.0],
       sun_col: [1.0, 0.92, 0.78, 0.0],
       sky_col: [0.36, 0.44, 0.56, 0.0],
