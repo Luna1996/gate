@@ -411,7 +411,11 @@ fn register_callbacks(world: &mut World) {
             dlss.rr = false;
           }
           #[cfg(feature = "dlss")]
-          info!("DLSS → {:?}（内部 {:?}）", dlss.mode, dlss.mode.ratio());
+          info!(
+            "DLSS → {:?}（内部 {}）",
+            dlss.mode,
+            dlss.mode.ratio_for(dlss.rr && dlss.rr_supported)
+          );
           #[cfg(not(feature = "dlss"))]
           info!("DLSS ! 构建缺 --features dlss，档位不生效");
           if let Ok(mut menu) = menu.single_mut() {

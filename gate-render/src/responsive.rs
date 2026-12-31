@@ -44,12 +44,16 @@ pub fn resize_render_targets(
     DlssMode::Off
   };
   let dlss_on = mode != DlssMode::Off;
+  let rr = settings
+    .as_deref()
+    .is_some_and(|s| s.rr_supported && (s.rr || std::env::var_os("GATE_RR").is_some()));
   let new_size = if dlss_on {
-    let r = mode.ratio();
+    let r = mode.ratio_for(rr);
     UVec2::new(
-      ((full.x as f32 * r) as u32).max(MIN_DIM).min(full.x),
-      ((full.y as f32 * r) as u32).max(MIN_DIM).min(full.y),
+      (full.x as f32 * r).round().max(MIN_DIM as f32) as u32,
+      (full.y as f32 * r).round().max(MIN_DIM as f32) as u32,
     )
+    .min(full)
   } else {
     render_size_for_window(full, scale.factor)
   };

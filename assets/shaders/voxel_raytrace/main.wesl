@@ -2127,11 +2127,28 @@ fn post_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
   var c = textureSampleLevel(post_src0, post_samp, uv, 0.0).rgb;
   let bloom = textureSampleLevel(post_src1, post_samp, uv, 0.0).rgb;
   c = c + bloom * post_u.bloom;
-  let d = textureLoad(post_deco, coord, 0);
-  c = c * (1.0 - d.a) + d.rgb;
   c = tonemap_color(c, post_u.mode);
   c = linear_to_srgb(c);
   textureStore(post_final, coord, vec4<f32>(c, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn deco_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = textureDimensions(post_final);
+  if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+  let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+  var c = srgb_to_linear(textureLoad(post_src0, coord, 0).rgb);
+  let dd = textureDimensions(post_deco);
+  let dc = vec2<i32>(
+    min(i32(f32(gid.x) * f32(dd.x) / f32(dims.x)), i32(dd.x) - 1),
+    min(i32(f32(gid.y) * f32(dd.y) / f32(dims.y)), i32(dd.y) - 1),
+  );
+  let d = textureLoad(post_deco, dc, 0);
+  if (d.a > 0.0) {
+    let deco = linear_to_srgb(tonemap_color(d.rgb, post_u.mode));
+    c = mix(c, srgb_to_linear(deco), d.a);
+  }
+  textureStore(post_final, coord, vec4<f32>(linear_to_srgb(c), 1.0));
 }
 
 @compute @workgroup_size(8, 8, 1)

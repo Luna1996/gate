@@ -107,7 +107,16 @@ pub struct DlssGpu {
   reset: bool,
 }
 
-fn perf_quality(mode: DlssMode) -> dlss_wgpu::DlssPerfQualityMode {
+fn perf_quality(mode: DlssMode, rr: bool) -> dlss_wgpu::DlssPerfQualityMode {
+  let mode = if rr {
+    match mode {
+      DlssMode::Quality | DlssMode::Balanced => DlssMode::Performance,
+      DlssMode::Performance | DlssMode::Ultra => DlssMode::Ultra,
+      other => other,
+    }
+  } else {
+    mode
+  };
   match mode {
     DlssMode::Off | DlssMode::Dlaa => dlss_wgpu::DlssPerfQualityMode::Dlaa,
     DlssMode::Quality => dlss_wgpu::DlssPerfQualityMode::Quality,
@@ -181,7 +190,7 @@ fn sync_dlss_ctx(
   let created = if use_rr {
     dlss_wgpu::ray_reconstruction::DlssRayReconstruction::new(
       out,
-      perf_quality(settings.mode),
+      perf_quality(settings.mode, use_rr),
       dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors,
       dlss_wgpu::ray_reconstruction::DlssRayReconstructionRoughnessMode::Packed,
       dlss_wgpu::ray_reconstruction::DlssRayReconstructionDepthMode::Linear,
@@ -193,7 +202,7 @@ fn sync_dlss_ctx(
   } else {
     dlss_wgpu::super_resolution::DlssSuperResolution::new(
       out,
-      perf_quality(settings.mode),
+      perf_quality(settings.mode, false),
       dlss_wgpu::DlssFeatureFlags::AutoExposure
         | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors,
       sdk,
@@ -242,7 +251,7 @@ fn sync_dlss_ctx(
 static EVAL_FAIL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 #[derive(bevy::ecs::system::SystemParam)]
-struct DlssEvalInputs<'w> {
+pub(crate) struct DlssEvalInputs<'w> {
   color: Option<Res<'w, DdaColorView>>,
   aux: Option<Res<'w, AuxTexCache>>,
   view: Option<Res<'w, DdaViewUniform>>,
@@ -251,7 +260,11 @@ struct DlssEvalInputs<'w> {
   adapter: Res<'w, RenderAdapter>,
 }
 
-fn dispatch_dlss_eval(mut ctx: RenderContext, mut gpu: ResMut<DlssGpu>, inputs: DlssEvalInputs) {
+pub(crate) fn dispatch_dlss_eval(
+  mut ctx: RenderContext,
+  mut gpu: ResMut<DlssGpu>,
+  inputs: DlssEvalInputs,
+) {
   let DlssEvalInputs { color, aux, view, cam, scale, adapter } = inputs;
   let (Some(color), Some(aux), Some(view)) =
     (color.as_deref().map(|c| c.0.clone()), aux.as_deref(), view.as_deref().copied())

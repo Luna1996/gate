@@ -53,9 +53,20 @@ impl DlssMode {
     match self {
       Self::Off | Self::Dlaa => 1.0,
       Self::Quality => 2.0 / 3.0,
-      Self::Balanced => 0.577,
+      Self::Balanced => 0.58,
       Self::Performance => 0.5,
       Self::Ultra => 1.0 / 3.0,
+    }
+  }
+
+  pub fn ratio_for(self, rr: bool) -> f32 {
+    if !rr {
+      return self.ratio();
+    }
+    match self {
+      Self::Off | Self::Dlaa => 1.0,
+      Self::Quality | Self::Balanced => 0.5,
+      Self::Performance | Self::Ultra => 1.0 / 3.0,
     }
   }
 }
@@ -427,6 +438,10 @@ pub(crate) struct AuxTexCache {
   post_blur_h_bg: Option<BindGroup>,
   post_blur_v_bg: Option<BindGroup>,
   post_tonemap_bg: Option<BindGroup>,
+  deco_comp: Option<Texture>,
+  deco_comp_view: Option<TextureView>,
+  deco_comp_bg: Option<BindGroup>,
+  deco_comp_size: UVec2,
 
   perf_vis: Option<Texture>,
   perf_vis_view: Option<TextureView>,
@@ -470,6 +485,7 @@ impl AuxTexCache {
       && self.post_blur_h_bg.is_some()
       && self.post_blur_v_bg.is_some()
       && self.post_tonemap_bg.is_some()
+      && self.deco_comp_bg.is_some()
   }
 }
 
@@ -557,6 +573,7 @@ pub(crate) struct DdaPipelines {
   bloom_h_pipeline: ComputePipe,
   bloom_v_pipeline: ComputePipe,
   tonemap_pipeline: ComputePipe,
+  deco_composite_pipeline: ComputePipe,
 
   pub(crate) beam_pipeline: ComputePipe,
 
@@ -704,6 +721,13 @@ impl Plugin for BrickMapDdaPlugin {
         RenderGraph,
         dispatch_dda
           .in_set(bevy::render::renderer::RenderGraphSystems::Render)
+          .before(camera_driver),
+      )
+      .add_systems(
+        RenderGraph,
+        dispatch_deco_composite
+          .in_set(bevy::render::renderer::RenderGraphSystems::Render)
+          .after(crate::dlss::dispatch_dlss_eval)
           .before(camera_driver),
       )
       .add_systems(
@@ -1285,7 +1309,8 @@ pub(crate) fn init_dda_pipelines(
   let bloom_down = pipe("gate_bloom_down", post_layouts.clone(), "bloom_down");
   let bloom_h = pipe("gate_bloom_blur_h", post_layouts.clone(), "bloom_blur_h");
   let bloom_v = pipe("gate_bloom_blur_v", post_layouts.clone(), "bloom_blur_v");
-  let tonemap = pipe("gate_post_tonemap", post_layouts, "post_tonemap");
+  let tonemap = pipe("gate_post_tonemap", post_layouts.clone(), "post_tonemap");
+  let deco_composite = pipe("gate_deco_composite", post_layouts, "deco_composite");
 
   let beam = pipe("gate_beam", layouts, "beam_main");
 
@@ -1344,6 +1369,7 @@ pub(crate) fn init_dda_pipelines(
     bloom_h_pipeline: bloom_h,
     bloom_v_pipeline: bloom_v,
     tonemap_pipeline: tonemap,
+    deco_composite_pipeline: deco_composite,
     beam_pipeline: beam,
     eye_histogram_pipeline: eye_histogram,
     eye_update_pipeline: eye_update,
@@ -1397,6 +1423,7 @@ pub(crate) struct PrepareDdaBindGroupsParams<'w, 's> {
   tune: DdaTune<'w>,
   beam_cache: ResMut<'w, AuxTexCache>,
   dlss_src: Res<'w, DlssBlitSource>,
+  dlss_frame: Option<Res<'w, DlssFrame>>,
   deco: ResMut<'w, crate::deco::DecoGpu>,
   deco_snap: Option<Res<'w, crate::deco::DecoSnapshot>>,
   rt: Option<Res<'w, crate::rt::RtWorld>>,
@@ -1426,6 +1453,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     tune,
     mut beam_cache,
     dlss_src,
+    dlss_frame,
     mut deco,
     deco_snap,
     rt,
@@ -1447,7 +1475,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     return;
   };
   deco.ensure_pipeline(&render_device, wgpu::TextureFormat::Rgba16Float);
-  deco.ensure_target(&render_device, crate::consts::VIEW_SIZE.x, crate::consts::VIEW_SIZE.y);
+  deco.ensure_target(&render_device, scale.size.x, scale.size.y);
 
   let mut u = UniformBuffer::from(*view_uniform);
   u.write_buffer(&render_device, &queue);
@@ -1950,6 +1978,62 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
   beam_cache.post_blur_v_bg = post_bgs.2;
   beam_cache.post_tonemap_bg = post_bgs.3;
 
+  let comp_size = if dlss_src.0.is_some() {
+    dlss_frame.as_ref().map(|f| f.out_size).filter(|s| s.x > 0 && s.y > 0).unwrap_or(scale.size)
+  } else {
+    scale.size
+  };
+  if beam_cache.deco_comp.is_none() || beam_cache.deco_comp_size != comp_size {
+    let texture = render_device.create_texture(&TextureDescriptor {
+      label: Some("gate_deco_composite"),
+      size: Extent3d { width: comp_size.x, height: comp_size.y, depth_or_array_layers: 1 },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: TextureDimension::D2,
+      format: TextureFormat::Rgba8Unorm,
+      usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+      view_formats: &[],
+    });
+    beam_cache.deco_comp_view = Some(texture.create_view(&TextureViewDescriptor::default()));
+    beam_cache.deco_comp = Some(texture);
+    beam_cache.deco_comp_size = comp_size;
+  }
+  beam_cache.deco_comp_bg = if let (
+    src,
+    Some(hdr),
+    Some(dummy),
+    Some(dst),
+    Some(sampler),
+    Some(post_buf),
+    Some(deco_view),
+  ) = (
+    dlss_src.0.as_deref().unwrap_or(&tex_view.texture_view),
+    beam_cache.hdr_scene_view.as_ref(),
+    beam_cache.bloom_a_view.as_ref(),
+    beam_cache.deco_comp_view.as_ref(),
+    beam_cache.post_sampler.as_ref(),
+    beam_cache.post_buf.as_ref(),
+    deco.color_view.as_ref(),
+  ) {
+    let layout = pipeline_cache.get_bind_group_layout(&pipelines.post_layout);
+    let post_u = post_buf.binding().expect("post uniform");
+    Some(render_device.create_bind_group(
+      Some("gate_deco_composite_bg"),
+      &layout,
+      &[
+        BindGroupEntry { binding: 40, resource: BindingResource::TextureView(src) },
+        BindGroupEntry { binding: 41, resource: BindingResource::TextureView(hdr) },
+        BindGroupEntry { binding: 42, resource: BindingResource::TextureView(dummy) },
+        BindGroupEntry { binding: 43, resource: BindingResource::TextureView(dst) },
+        BindGroupEntry { binding: 44, resource: BindingResource::Sampler(sampler) },
+        BindGroupEntry { binding: 45, resource: post_u.clone() },
+        BindGroupEntry { binding: 46, resource: BindingResource::TextureView(deco_view) },
+      ],
+    ))
+  } else {
+    None
+  };
+
   let mut compose_entries: Vec<BindGroupEntry> = BindGroupEntries::sequential((
     beam_cache.bloom_a_view.as_ref().expect("bloom view 未建"),
     &u,
@@ -2207,17 +2291,13 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
         view_uniform.cam_pos_voxel.z,
         view_uniform.wind.w,
       ],
-      screen: [
-        crate::consts::VIEW_SIZE.x as f32,
-        crate::consts::VIEW_SIZE.y as f32,
-        deco.count as f32,
-        deco.tile_count as f32,
-      ],
+      screen: [scale.size.x as f32, scale.size.y as f32, deco.count as f32, deco.tile_count as f32],
       sun: [0.392, 0.737, 0.552, 0.0],
       sun_col: [1.0, 0.92, 0.78, 0.0],
       sky_col: [0.36, 0.44, 0.56, 0.0],
       lod: [view_uniform.lod.x, view_uniform.lod.y, view_uniform.lod.z, view_uniform.lod.w],
       planes: crate::deco::cull_planes(&vp),
+      jitter: [view_uniform.dlss.x, view_uniform.dlss.y, view_uniform.dlss.z, view_uniform.dlss.w],
     };
     if deco.uniform_buf.is_none() {
       deco.uniform_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
@@ -2323,7 +2403,11 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
       deco.cull_bind_group = next_cull_bg;
     }
   }
-  let blit_view = dlss_src.0.as_ref().map_or(&tex_view.texture_view, |v| v.as_ref());
+  let blit_view = beam_cache
+    .deco_comp_view
+    .as_ref()
+    .or_else(|| dlss_src.0.as_deref())
+    .unwrap_or(&tex_view.texture_view);
   let blit_bg = render_device.create_bind_group(
     None,
     &blit_layout,
@@ -2473,6 +2557,7 @@ fn dda_pipelines_ready(cx: &DdaReadyCtx<'_>) -> bool {
     && comp(&cx.pipelines.bloom_h_pipeline)
     && comp(&cx.pipelines.bloom_v_pipeline)
     && comp(&cx.pipelines.tonemap_pipeline)
+    && comp(&cx.pipelines.deco_composite_pipeline)
     && (!cx.eye_on
       || comp(&cx.pipelines.eye_histogram_pipeline) && comp(&cx.pipelines.eye_update_pipeline))
 }
@@ -3156,6 +3241,34 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
       },
     );
   }
+}
+
+fn dispatch_deco_composite(
+  mut ctx: RenderContext,
+  mut profiler: ResMut<crate::profiler::GpuProfilerRes>,
+  aux: Option<Res<AuxTexCache>>,
+  pipelines: Option<Res<DdaPipelines>>,
+  pipeline_cache: Option<Res<PipelineCache>>,
+) {
+  let (Some(aux), Some(pipelines), Some(pipeline_cache)) = (aux, pipelines, pipeline_cache) else {
+    return;
+  };
+  let Some(bg) = aux.deco_comp_bg.as_ref() else { return };
+  let Some(pipe) = pipelines.deco_composite_pipeline.get(&pipeline_cache) else { return };
+  let size = aux.deco_comp_size;
+  if size.x == 0 || size.y == 0 {
+    return;
+  }
+  crate::profiler::gpu_compute_pass(
+    &mut profiler,
+    ctx.command_encoder(),
+    "gate_deco_composite",
+    |pass| {
+      pass.set_pipeline(pipe);
+      pass.set_bind_group(7, bg, &[]);
+      pass.dispatch_workgroups(size.x.div_ceil(8), size.y.div_ceil(8), 1);
+    },
+  );
 }
 
 #[derive(bevy::ecs::system::SystemParam)]

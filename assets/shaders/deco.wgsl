@@ -53,6 +53,7 @@ struct DecoU {
   sky_col: vec4<f32>,
   lod: vec4<f32>,
   planes: array<vec4<f32>, 6>,
+  jitter: vec4<f32>,
 };
 
 struct GiU {
@@ -502,7 +503,11 @@ fn deco_root_sample(g: GridDesc, gi: u32, root_i: vec3<i32>, root_c: vec3<f32>, 
   }
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let dims = vec2<i32>(textureDimensions(dda_vis));
-  let hp = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+  let hp = clamp(
+    vec2<i32>(floor(uv * vec2<f32>(dims) - u.jitter.xy)),
+    vec2<i32>(0),
+    dims - vec2<i32>(1),
+  );
   let raw = textureLoad(dda_vis, hp, 0);
   if (raw.x == VIS_CAM || (raw.w & 1u) == 0u) { return vec4<f32>(0.0); }
   let salt = deco_pose_salt(gi);
@@ -515,7 +520,11 @@ fn deco_root_sample(g: GridDesc, gi: u32, root_i: vec3<i32>, root_c: vec3<f32>, 
     return vec4<f32>(0.0);
   }
   let hdims = vec2<i32>(textureDimensions(hdr_scene));
-  let hc = clamp(vec2<i32>(floor(uv * vec2<f32>(hdims))), vec2<i32>(0), hdims - vec2<i32>(1));
+  let hc = clamp(
+    vec2<i32>(floor(uv * vec2<f32>(hdims) - u.jitter.xy)),
+    vec2<i32>(0),
+    hdims - vec2<i32>(1),
+  );
   return vec4<f32>(textureLoad(hdr_scene, hc, 0).rgb, 1.0);
 }
 
@@ -772,10 +781,11 @@ fn fs_main(i: VOut) -> FSOut {
   if (!hit) {
     discard;
   }
-  let px = vec2<i32>(p);
   let dims = vec2<i32>(textureDimensions(dda_vis));
   let out_sz = max(vec2<i32>(u.screen.xy), vec2<i32>(1, 1));
-  let sp = vec2<i32>(px.x * dims.x / out_sz.x, px.y * dims.y / out_sz.y);
+  let sp = vec2<i32>(
+    floor(p * vec2<f32>(dims) / vec2<f32>(out_sz) - u.jitter.xy),
+  );
   if (sp.x >= 0 && sp.y >= 0 && sp.x < dims.x && sp.y < dims.y) {
     let raw = textureLoad(dda_vis, sp, 0).x;
     if (raw != 0xFFFFFFFFu) {

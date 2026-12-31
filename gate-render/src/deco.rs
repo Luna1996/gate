@@ -40,6 +40,7 @@ pub struct DecoUniform {
   pub sky_col: [f32; 4],
   pub lod: [f32; 4],
   pub planes: [[f32; 4]; 6],
+  pub jitter: [f32; 4],
 }
 
 pub fn cull_planes(view_proj: &[[f32; 4]; 4]) -> [[f32; 4]; 6] {

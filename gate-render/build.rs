@@ -14,6 +14,7 @@ const ENTRY_POINTS: &[&str] = &[
   "bloom_blur_h",
   "bloom_blur_v",
   "post_tonemap",
+  "deco_composite",
   "beam_main",
   "gi_light_sweep",
   "gi_gather",
