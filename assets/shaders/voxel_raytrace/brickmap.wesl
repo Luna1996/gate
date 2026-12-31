@@ -46,13 +46,18 @@ fn sample_brickmap(g: Grid, voxel: vec3<i32>) -> u32 {
       bit_in_word = child_idx - 32u;
     }
     let bit = 1u << bit_in_word;
-    if ((mask_word & bit) == 0u) {
-      return palette;      }
-
     if (level == 3u) {
+      let w2 = ts(node_addr + 2u);
+      if ((w2 & 0xFFFFu) == 0xFFFFu) {
+        if ((mask_word & bit) != 0u) { return w2 >> 16u; }
+        return 0u;
+      }
+      if ((mask_word & bit) == 0u) { return palette; }
       let w = ts(node_addr + NODE_FIXED_WORDS + (child_idx >> 1u));
       return (w >> ((child_idx & 1u) * 16u)) & 0xFFFFu;
     }
+    if ((mask_word & bit) == 0u) {
+      return palette;      }
 
     var popcount_below: u32;
     if (child_idx < 32u) {

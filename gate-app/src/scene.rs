@@ -17,12 +17,14 @@ use crate::{
     STARTUP_DEMO_SCENE,
   },
   height_field::MaterialDisplace,
-  mc, vox_scene,
+  infinite_meadow, mc, vox_scene,
 };
 
 pub(crate) const CUBE_IN_VOID: &str = "cube_in_void";
 
 pub(crate) const INFINITE_CUBES: &str = "infinite_cubes";
+
+pub(crate) const INFINITE_MEADOW: &str = infinite_meadow::WORLD;
 
 pub(crate) const GLASS_TEST: &str = "glass_test";
 
@@ -63,6 +65,7 @@ pub(crate) fn setup(
   let mut water_seed = Vec::new();
   let mut water_pal = None;
   let mut water_test = false;
+  let mut reset_camera = false;
   let mut scene_water = WaterSettings::default();
   if STARTUP_DEMO_SCENE {
     paint_demo_palette(&mut grid);
@@ -79,6 +82,7 @@ pub(crate) fn setup(
       WATER_TEST => water_test_camera(),
       LAKE_TEST => lake_test_camera(),
       mc::GREEN_FIELD => mc_camera(),
+      INFINITE_MEADOW => infinite_meadow::camera(),
       _ => (Vec3::new(406.5, 339.5, 431.5), Vec3::new(551.5, 330.5, 359.5)),
     };
     start_eye = config.camera.as_ref().map_or(cam_eye, |p| p.to_orbit().eye());
@@ -89,6 +93,11 @@ pub(crate) fn setup(
       bevy::log::info!("MC 地图：存档机位 {start_eye} 离出生点 {spawn} 过远 → 落在出生点");
       (cam_eye, cam_target) = mc_camera();
       start_eye = cam_eye;
+    }
+    if name == INFINITE_MEADOW && !infinite_meadow::eye_ok(start_eye) {
+      (cam_eye, cam_target) = infinite_meadow::camera();
+      start_eye = cam_eye;
+      reset_camera = true;
     }
     let info =
       build_world(&mut grid, &name, &pbr_ids, start_eye.as_ivec3(), &mut stream, &mut water_seed)
@@ -136,7 +145,7 @@ pub(crate) fn setup(
   } else {
     OrbitCamera::from_eye(cam_eye, cam_target)
   };
-  let saved = config.camera;
+  let saved = if reset_camera { None } else { config.camera };
   let orbit = saved.as_ref().map_or(orbit, |p| p.to_orbit());
   commands.insert_resource(orbit);
   commands.insert_resource(DdaCameraConfig::from_orbit(
@@ -235,12 +244,20 @@ fn build_world(
 ) -> Result<vox_scene::VoxSceneInfo, Box<dyn std::error::Error>> {
   let vpm = if name == mc::GREEN_FIELD || name == WATER_TEST {
     mc::VOXELS_PER_BLOCK as f32
+  } else if name == INFINITE_MEADOW {
+    infinite_meadow::VOXELS_PER_METER
   } else if name == LAKE_TEST {
     8.0
   } else {
     vox_scene::voxel_per_meter(name)
   };
   grid.set_voxel_per_meter(vpm);
+  stream.detail_full_chunks = crate::infinite_cubes::DETAIL_FULL_CHUNKS;
+  stream.detail_fine_chunks = crate::infinite_cubes::DETAIL_FINE_CHUNKS;
+  if name == mc::GREEN_FIELD || name == WATER_TEST {
+    stream.detail_full_chunks = 1;
+    stream.detail_fine_chunks = 6;
+  }
   bevy::log::info!("世界 {name}: {vpm:.1} vx/m");
   if name == CUBE_IN_VOID {
     stream.set_source(None);
@@ -249,6 +266,18 @@ fn build_world(
   if name == INFINITE_CUBES {
     stream.set_source(None);
     return Ok(build_infinite_cubes(grid, pbr_ids, cam_eye, stream.coarse_radius));
+  }
+  if name == INFINITE_MEADOW {
+    stream.set_source(None);
+    stream.load_radius = 2;
+    stream.unload_radius = 3;
+    stream.coarse_radius = infinite_meadow::COARSE_RADIUS;
+    stream.coarse_height = 3;
+    stream.detail_full_chunks = infinite_meadow::FULL_CHUNKS;
+    stream.detail_fine_chunks = infinite_meadow::FINE_CHUNKS;
+    let (info, source) = infinite_meadow::build(grid, cam_eye);
+    stream.set_source(Some(source));
+    return Ok(info);
   }
   if name == GLASS_TEST {
     stream.set_source(None);

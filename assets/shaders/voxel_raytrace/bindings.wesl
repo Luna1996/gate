@@ -26,6 +26,7 @@ struct PostUniform {
 @group(7) @binding(43) var post_final: texture_storage_2d<rgba8unorm, write>;
 @group(7) @binding(44) var post_samp: sampler;
 @group(7) @binding(45) var<uniform> post_u: PostUniform;
+@group(7) @binding(46) var post_deco: texture_2d<f32>;
 @group(0) @binding(2) var beam_depth: texture_storage_2d<r32float, read_write>;
 @group(0) @binding(3) var<storage, read> eye_adapt_ro: array<u32>;
 @group(0) @binding(4) var dda_hit: texture_storage_2d<rgba32uint, read_write>;
@@ -40,6 +41,7 @@ struct DdaViewUniform {
   cam_pos_voxel: vec4<f32>,
   lod: vec4<f32>,
   dlss: vec4<f32>,
+  wind: vec4<f32>,
 }
 @group(0) @binding(1) var<uniform> view_u: DdaViewUniform;
 
@@ -224,6 +226,13 @@ struct FogUniform {
 @group(5) @binding(11) var<storage, read_write> lt_event: array<atomic<u32>>;
 @group(5) @binding(12) var<storage, read_write> irc_dirty_mark: array<atomic<u32>>;
 @group(5) @binding(13) var<storage, read_write> irc_dirty: array<atomic<u32>>;
+
+struct SunPending {
+  root: vec4<i32>,
+  normal: vec4<f32>,
+}
+@group(5) @binding(14) var<storage, read_write> sun_pending: array<SunPending>;
+@group(5) @binding(15) var<storage, read_write> sun_pending_count: array<atomic<u32>>;
 
 @group(6) @binding(0) var<uniform> fog_u_read: FogUniform;
 @group(6) @binding(1) var fog_tex: texture_2d<f32>;

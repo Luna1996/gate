@@ -2,6 +2,7 @@ pub mod brickmap;
 pub mod cloud;
 pub mod cloud_texture;
 pub mod consts;
+pub mod deco;
 #[cfg(feature = "dlss")]
 pub mod dlss;
 pub mod gi;

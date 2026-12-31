@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use gate_voxel::{PaletteEntry, PaletteId};
+use gate_voxel::{PaletteEntry, PaletteFlags, PaletteId};
 
 const SLOT_LIMIT: u16 = 65_000;
 
@@ -72,6 +72,16 @@ impl Pool {
 
   pub fn len(&self) -> usize {
     self.inner.lock().unwrap_or_else(|e| e.into_inner()).log.len()
+  }
+
+  pub fn color(&self, id: PaletteId) -> [u8; 3] {
+    let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.log.get((id.0 as usize).saturating_sub(1)).map_or([255, 255, 255], |(_, e)| e.color)
+  }
+
+  pub fn flags(&self, id: PaletteId) -> PaletteFlags {
+    let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.log.get((id.0 as usize).saturating_sub(1)).map_or(PaletteFlags::default(), |(_, e)| e.flags)
   }
 
   pub fn overflow_count(&self) -> usize {

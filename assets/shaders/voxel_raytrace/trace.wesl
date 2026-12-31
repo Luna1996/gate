@@ -30,6 +30,20 @@ fn mask_pop_below(mask: u64, idx: u32) -> u32 {
   return u32(countOneBits(below));
 }
 
+const MONO_LEAF_TAG: u32 = 0xFFFFu;
+
+fn leaf_color(b: Brick, idx: u32) -> u32 {
+  if (b.pal == MONO_LEAF_TAG) {
+    if (mask_bit(b.mask, idx)) { return b.pal_rep; }
+    return 0u;
+  }
+  if (mask_bit(b.mask, idx)) {
+    let w = ts(b.addr + NODE_FIXED_WORDS + (idx >> 1u));
+    return (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
+  }
+  return b.pal;
+}
+
 const LEAF_LOD_FP: f32 = 3.4e38;
 
 const LEAF_LOD_SCAN_CAP: u32 = 8u;
@@ -196,13 +210,8 @@ fn trace_chunk_opaque(chunk_base: u32, chunk_min: vec3<f32>,
       let cell = vec3<i32>(v >> sh) & vec3<i32>(3);
       let idx = u32(cell.z * 16 + cell.y * 4 + cell.x);
       if (level == 0u) {
-        if (mask_bit(b.mask, idx)) {
-          let w = ts(b.addr + NODE_FIXED_WORDS + (idx >> 1u));
-          let leaf_pal = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-          if (leaf_pal != 0u) { return VoxelHit(true, cur_t, leaf_pal, face, v); }
-        } else if (b.pal != 0u) {
-          return VoxelHit(true, cur_t, b.pal, face, v);
-        }
+        let leaf_pal = leaf_color(b, idx);
+        if (leaf_pal != 0u) { return VoxelHit(true, cur_t, leaf_pal, face, v); }
         let diag = diag_sampled(b.addr);
         if (diag) { atomicAdd(&lod_diag[DIAG_LEAF_ENTRIES], 1u); }
         if (leaf_lod && b.mask != u64(0) && cur_t * px_ang >= LEAF_LOD_FP) {
@@ -286,13 +295,8 @@ fn trace_chunk_opaque(chunk_base: u32, chunk_min: vec3<f32>,
       let cell = vec3<i32>(v >> sh2) & vec3<i32>(3);
       let idx = u32(cell.z * 16 + cell.y * 4 + cell.x);
       if (level == 0u) {
-        if (mask_bit(b.mask, idx)) {
-          let w = ts(b.addr + NODE_FIXED_WORDS + (idx >> 1u));
-          let dp = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-          if (dp != 0u) { return VoxelHit(true, cur_t, dp, face, v); }
-        } else if (b.pal != 0u) {
-          return VoxelHit(true, cur_t, b.pal, face, v);
-        }
+        let dp = leaf_color(b, idx);
+        if (dp != 0u) { return VoxelHit(true, cur_t, dp, face, v); }
       } else {
         let mb = mask_bit(b.mask, idx);
         if (mb) { break; }
@@ -360,12 +364,7 @@ fn trace_chunk(chunk_base: u32, chunk_min: vec3<f32>,
       let cell = vec3<i32>(v >> sh) & vec3<i32>(3);
       let idx = u32(cell.z * 16 + cell.y * 4 + cell.x);
       if (level == 0u) {
-        if (mask_bit(b.mask, idx)) {
-          let w = ts(b.addr + NODE_FIXED_WORDS + (idx >> 1u));
-          hit_pal = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-        } else {
-          hit_pal = b.pal;
-        }
+        hit_pal = leaf_color(b, idx);
         let diag = diag_sampled(b.addr);
         if (diag) { atomicAdd(&lod_diag[DIAG_LEAF_ENTRIES], 1u); }
         if (hit_pal == 0u && leaf_lod && b.mask != u64(0) && cur_t * px_ang >= LEAF_LOD_FP) {
@@ -460,11 +459,7 @@ fn trace_chunk(chunk_base: u32, chunk_min: vec3<f32>,
       let idx = u32(cell.z * 16 + cell.y * 4 + cell.x);
       hit_pal = 0u;
       if (level == 0u) {
-        if (mask_bit(b.mask, idx)) {
-          let w = ts(b.addr + NODE_FIXED_WORDS + (idx >> 1u));
-          hit_pal = (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
-        } else {
-          hit_pal = b.pal;          }
+        hit_pal = leaf_color(b, idx);
       } else {
         if (mask_bit(b.mask, idx)) { break; }
         hit_pal = b.pal;

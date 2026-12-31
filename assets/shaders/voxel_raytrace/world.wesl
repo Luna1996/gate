@@ -72,6 +72,14 @@ fn nb_solid_fast(base: u32, leaf: u32, leaf_pal: u32, mask: u64, c: vec3<i32>, o
   return normal_solid(base, leaf_pal);
 }
 
+fn nb_solid_mono(base: u32, color: u32, mask: u64, c: vec3<i32>, off: vec3<i32>) -> f32 {
+  let n = c + off;
+  if (any(n < vec3<i32>(0)) || any(n > vec3<i32>(3))) { return -1.0; }
+  let idx = u32(n.z * 16 + n.y * 4 + n.x);
+  if ((mask & (u64(1) << idx)) != u64(0)) { return normal_solid(base, color); }
+  return 0.0;
+}
+
 fn leaf_brick_of(g: Grid, voxel: vec3<i32>) -> u32 {
   let m = ((voxel % vec3<i32>(i32(CHUNK_SIZE))) + vec3<i32>(i32(CHUNK_SIZE))) % vec3<i32>(i32(CHUNK_SIZE));
   let chunk_i = (voxel - m) / vec3<i32>(i32(CHUNK_SIZE));
@@ -124,12 +132,28 @@ fn voxel_normal_fast(g: Grid, voxel: vec3<i32>, face_id: u32, face_n: vec3<f32>)
   let leaf_pal = ts(leaf + 2u) & 0xFFFFu;
   let m = ((voxel % vec3<i32>(i32(CHUNK_SIZE))) + vec3<i32>(i32(CHUNK_SIZE))) % vec3<i32>(i32(CHUNK_SIZE));
   let c = m & vec3<i32>(3);
-  let xp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(1, 0, 0));
-  let xm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(-1, 0, 0));
-  let yp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 1, 0));
-  let ym = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, -1, 0));
-  let zp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, 1));
-  let zm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, -1));
+  var xp: f32;
+  var xm: f32;
+  var yp: f32;
+  var ym: f32;
+  var zp: f32;
+  var zm: f32;
+  if (leaf_pal == 0xFFFFu) {
+    let color = ts(leaf + 2u) >> 16u;
+    xp = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(1, 0, 0));
+    xm = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(-1, 0, 0));
+    yp = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(0, 1, 0));
+    ym = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(0, -1, 0));
+    zp = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(0, 0, 1));
+    zm = nb_solid_mono(g.palette_base, color, mask, c, vec3<i32>(0, 0, -1));
+  } else {
+    xp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(1, 0, 0));
+    xm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(-1, 0, 0));
+    yp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 1, 0));
+    ym = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, -1, 0));
+    zp = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, 1));
+    zm = nb_solid_fast(g.palette_base, leaf, leaf_pal, mask, c, vec3<i32>(0, 0, -1));
+  }
   if (any(vec3<f32>(xp, yp, zp) < vec3<f32>(0.0)) || any(vec3<f32>(xm, ym, zm) < vec3<f32>(0.0))) {
     return voxel_normal(g, voxel, face_id, face_n);
   }

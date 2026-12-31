@@ -1,8 +1,11 @@
 use super::coords::{BRICK_FACTOR, CHUNK_SIZE, LEVEL_EXTENT, child_linear_idx};
+use crate::deco::Decoration;
 use crate::palette::{PALETTE_BITS, PaletteId};
+use std::sync::Arc;
 
 pub const LEAF_VOXELS_PER_WORD: usize = 32 / PALETTE_BITS as usize;
 pub const LEAF_INLINE_WORDS: usize = 64 / LEAF_VOXELS_PER_WORD;
+pub const MONO_LEAF_TAG: u32 = 0xFFFF;
 const LEAF_VOXELS: usize = LEAF_INLINE_WORDS * LEAF_VOXELS_PER_WORD;
 const REP_TALLY_CAP: usize = 8;
 
@@ -93,6 +96,7 @@ enum NodeKind {
   Uniform,
   Split,
   Leaf,
+  MonoLeaf,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +111,22 @@ impl Node {
   #[inline]
   fn uniform(palette: PaletteId) -> Self {
     Self { mask: 0, off: 0, palette, kind: NodeKind::Uniform }
+  }
+}
+
+#[inline]
+fn mono_get(n: Node, i: u32) -> PaletteId {
+  if (n.mask & (1u64 << i)) != 0 { n.palette } else { PaletteId::AIR }
+}
+
+#[inline]
+fn mono_tile_color(n: Node) -> Option<PaletteId> {
+  if n.mask == 0 {
+    Some(PaletteId::AIR)
+  } else if n.mask == u64::MAX {
+    Some(n.palette)
+  } else {
+    None
   }
 }
 
@@ -279,6 +299,10 @@ pub struct ChunkTree {
   root_palette: PaletteId,
   identity_reset: bool,
   dirty_nodes: Vec<(u8, u32)>,
+  decorations: Arc<[Decoration]>,
+  deco_rev: u64,
+  block_foliage: Box<[u8; 4096]>,
+  block_solid: [u64; 64],
 }
 
 impl ChunkTree {
@@ -290,6 +314,10 @@ impl ChunkTree {
       root_palette: PaletteId::AIR,
       identity_reset: false,
       dirty_nodes: Vec::new(),
+      decorations: Arc::from([]),
+      deco_rev: 0,
+      block_foliage: Box::new([0; 4096]),
+      block_solid: [0; 64],
     }
   }
 
@@ -366,8 +394,19 @@ impl ChunkTree {
   fn node_rep(&self, id: usize) -> PaletteId {
     match self.nodes.get(id) {
       Some(n) if n.kind == NodeKind::Leaf => self.leaf(id).rep(),
+      Some(n) if n.kind == NodeKind::MonoLeaf => {
+        if n.mask == 0 {
+          PaletteId::AIR
+        } else {
+          n.palette
+        }
+      }
       _ => PaletteId::AIR,
     }
+  }
+
+  pub fn node_is_mono(&self, id: u32) -> bool {
+    self.nodes.get(id as usize).is_some_and(|n| n.kind == NodeKind::MonoLeaf)
   }
 
   pub fn node_inline_words(&self, id: u32) -> Option<[u32; LEAF_INLINE_WORDS]> {
@@ -397,6 +436,9 @@ impl ChunkTree {
 
   #[inline]
   fn leaf_set(&mut self, id: usize, i: u32, palette: PaletteId) {
+    if self.nodes[id].kind == NodeKind::MonoLeaf {
+      self.open_leaf(id);
+    }
     if self.nodes[id].mask == 0 {
       self.leaves.push([0; LEAF_INLINE_WORDS]);
       self.nodes[id].off = self.leaves.len() as u32 - 1;
@@ -411,6 +453,25 @@ impl ChunkTree {
   fn open_leaf(&mut self, idx: usize) {
     match self.nodes[idx].kind {
       NodeKind::Leaf => return,
+      NodeKind::MonoLeaf => {
+        let n = self.nodes[idx];
+        if n.mask == u64::MAX {
+          self.nodes[idx] = Node { mask: 0, off: 0, palette: n.palette, kind: NodeKind::Leaf };
+          return;
+        }
+        let mut inline = [0u32; LEAF_INLINE_WORDS];
+        let mut m = n.mask;
+        while m != 0 {
+          let i = m.trailing_zeros();
+          m &= m - 1;
+          inline[(i >> 1) as usize] |= (n.palette.get() as u32) << ((i & 1) * 16);
+        }
+        self.leaves.push(inline);
+        let off = self.leaves.len() as u32 - 1;
+        self.nodes[idx] =
+          Node { mask: !n.mask, off, palette: PaletteId::AIR, kind: NodeKind::Leaf };
+        return;
+      }
       NodeKind::Uniform => {}
       NodeKind::Split => unreachable!("层 3 恒为值块"),
     }
@@ -469,6 +530,7 @@ impl ChunkTree {
       Some(n) => match n.kind {
         NodeKind::Uniform => {}
         NodeKind::Leaf => out.extend_from_slice(self.leaf_words(*n)),
+        NodeKind::MonoLeaf => {}
         NodeKind::Split => {
           let child_extent = CHUNK_SIZE / BRICK_FACTOR;
           let count = n.mask.count_ones() as usize;
@@ -487,7 +549,14 @@ impl ChunkTree {
     let n = self.nodes[idx];
     out.push(n.mask as u32);
     out.push((n.mask >> 32) as u32);
-    out.push(pack_palette_word(n.palette, self.node_rep(idx)));
+    if n.kind == NodeKind::MonoLeaf {
+      out.push(MONO_LEAF_TAG | ((n.palette.get() as u32) << 16));
+    } else {
+      out.push(pack_palette_word(n.palette, self.node_rep(idx)));
+    }
+    if n.kind == NodeKind::MonoLeaf {
+      return;
+    }
     if n.mask == 0 {
       return;
     }
@@ -518,6 +587,7 @@ impl ChunkTree {
     match n.kind {
       NodeKind::Uniform => {}
       NodeKind::Leaf => total += LEAF_INLINE_WORDS,
+      NodeKind::MonoLeaf => {}
       NodeKind::Split => {
         let count = n.mask.count_ones() as usize;
         for slot in 0..count {
@@ -536,6 +606,9 @@ impl ChunkTree {
     }
     if n.kind == NodeKind::Leaf {
       return total + LEAF_INLINE_WORDS;
+    }
+    if n.kind == NodeKind::MonoLeaf {
+      return total;
     }
     let count = n.mask.count_ones() as usize;
     total += count;
@@ -627,6 +700,7 @@ impl ChunkTree {
         }
         bits
       }
+      NodeKind::MonoLeaf => n.mask,
       NodeKind::Split => {
         if n.mask == 0 {
           return uniform();
@@ -658,6 +732,7 @@ impl ChunkTree {
     match n.kind {
       NodeKind::Uniform => solid(n.palette),
       NodeKind::Leaf => solid(self.leaf(idx).get(child_linear_idx(x, y, z))),
+      NodeKind::MonoLeaf => solid(mono_get(n, child_linear_idx(x, y, z))),
       NodeKind::Split => {
         if n.mask == 0 {
           return solid(n.palette);
@@ -767,12 +842,19 @@ impl ChunkTree {
   ) -> BrickState {
     let (mask, palette) = self.node_mask_palette(idx);
     let node = self.nodes[idx];
-    if node.kind == NodeKind::Leaf {
-      let l = self.leaf(idx);
-      return if query_extent >= BRICK_FACTOR {
-        l.tile_color().map_or(BrickState::Mixed, brick_state_of)
+    if node.kind == NodeKind::Leaf || node.kind == NodeKind::MonoLeaf {
+      let cell = child_linear_idx(x, y, z);
+      return if node.kind == NodeKind::Leaf {
+        let l = self.leaf(idx);
+        if query_extent >= BRICK_FACTOR {
+          l.tile_color().map_or(BrickState::Mixed, brick_state_of)
+        } else {
+          brick_state_of(l.get(cell))
+        }
+      } else if query_extent >= BRICK_FACTOR {
+        mono_tile_color(node).map_or(BrickState::Mixed, brick_state_of)
       } else {
-        brick_state_of(l.get(child_linear_idx(x, y, z)))
+        brick_state_of(mono_get(node, cell))
       };
     }
     if cur_extent <= query_extent {
@@ -831,6 +913,7 @@ impl ChunkTree {
     match node.kind {
       NodeKind::Uniform => brick_state_of(node.palette),
       NodeKind::Leaf => self.leaf(idx).tile_color().map_or(BrickState::Mixed, brick_state_of),
+      NodeKind::MonoLeaf => mono_tile_color(node).map_or(BrickState::Mixed, brick_state_of),
       NodeKind::Split => {
         if node.mask == 0 {
           return brick_state_of(node.palette);
@@ -851,12 +934,19 @@ impl ChunkTree {
   ) -> Option<PaletteId> {
     let (mask, palette) = self.node_mask_palette(idx);
     let node = self.nodes[idx];
-    if node.kind == NodeKind::Leaf {
-      let l = self.leaf(idx);
-      return if query_extent >= BRICK_FACTOR {
-        l.tile_color().and_then(solid)
+    if node.kind == NodeKind::Leaf || node.kind == NodeKind::MonoLeaf {
+      let cell = child_linear_idx(x, y, z);
+      return if node.kind == NodeKind::Leaf {
+        let l = self.leaf(idx);
+        if query_extent >= BRICK_FACTOR {
+          l.tile_color().and_then(solid)
+        } else {
+          solid(l.get(cell))
+        }
+      } else if query_extent >= BRICK_FACTOR {
+        mono_tile_color(node).and_then(solid)
       } else {
-        solid(l.get(child_linear_idx(x, y, z)))
+        solid(mono_get(node, cell))
       };
     }
     if cur_extent <= query_extent {
@@ -915,6 +1005,7 @@ impl ChunkTree {
     match node.kind {
       NodeKind::Uniform => solid(node.palette),
       NodeKind::Leaf => self.leaf(idx).tile_color().and_then(solid),
+      NodeKind::MonoLeaf => mono_tile_color(node).and_then(solid),
       NodeKind::Split => {
         if node.mask == 0 {
           return solid(node.palette);
@@ -1133,6 +1224,18 @@ impl ChunkTree {
     if self.nodes[node].kind != NodeKind::Leaf {
       unreachable!("descend_to 已把 4³ 目标归一成值块");
     }
+    if !palette.is_air()
+      && inside != u64::MAX
+      && self.nodes[node].mask == 0
+      && self.nodes[node].palette.is_air()
+    {
+      let changed = inside.count_ones();
+      self.nodes[node] = Node { mask: inside, off: 0, palette, kind: NodeKind::MonoLeaf };
+      for anc in path.iter_rev() {
+        self.try_merge(anc);
+      }
+      return changed;
+    }
 
     let mut write = 0u64;
     {
@@ -1175,6 +1278,12 @@ impl ChunkTree {
         }
         return;
       }
+      NodeKind::MonoLeaf => {
+        if let Some(p) = mono_tile_color(self.nodes[idx]) {
+          self.nodes[idx] = Node::uniform(p);
+        }
+        return;
+      }
       NodeKind::Split => {}
     }
     let (mask, palette) = (self.nodes[idx].mask, self.nodes[idx].palette);
@@ -1197,6 +1306,10 @@ impl ChunkTree {
           None => return,
         },
         NodeKind::Split => return,
+        NodeKind::MonoLeaf => match mono_tile_color(cn) {
+          Some(p) => p,
+          None => return,
+        },
       };
       match target {
         None => target = Some(p),
@@ -1270,6 +1383,13 @@ impl ChunkTree {
     match node.kind {
       NodeKind::Uniform => node.palette,
       NodeKind::Leaf => self.leaf(id).rep(),
+      NodeKind::MonoLeaf => {
+        if node.mask == 0 {
+          PaletteId::AIR
+        } else {
+          node.palette
+        }
+      }
       NodeKind::Split => {
         if node.mask != u64::MAX && !node.palette.is_air() {
           return node.palette;
@@ -1286,7 +1406,45 @@ impl ChunkTree {
   }
 
   pub fn is_empty(&self) -> bool {
-    self.nodes.is_empty() && self.root_palette.is_air()
+    self.nodes.is_empty() && self.root_palette.is_air() && self.decorations.is_empty()
+  }
+
+  pub fn has_voxel_content(&self) -> bool {
+    !self.nodes.is_empty() || !self.root_palette.is_air()
+  }
+
+  pub fn decorations(&self) -> &[Decoration] {
+    &self.decorations
+  }
+
+  pub fn set_decorations(&mut self, decorations: Vec<Decoration>) {
+    self.decorations = decorations.into();
+    self.deco_rev = crate::deco::next_rev();
+  }
+
+  pub fn deco_rev(&self) -> u64 {
+    self.deco_rev
+  }
+
+  pub fn set_block_foliage(&mut self, i: usize, kind: u8) {
+    self.block_foliage[i] = kind;
+  }
+
+  pub fn block_foliage(&self, i: usize) -> u8 {
+    self.block_foliage[i]
+  }
+
+  pub fn set_block_solid(&mut self, i: usize, solid: bool) {
+    let bit = 1u64 << (i % 64);
+    if solid {
+      self.block_solid[i / 64] |= bit;
+    } else {
+      self.block_solid[i / 64] &= !bit;
+    }
+  }
+
+  pub fn block_solid(&self, i: usize) -> bool {
+    (self.block_solid[i / 64] >> (i % 64)) & 1 != 0
   }
 
   pub fn compact(&mut self) {
@@ -1333,6 +1491,9 @@ impl ChunkTree {
             new_leaves.push(self.leaves[node.off as usize]);
             node.off = (new_leaves.len() - 1) as u32;
           }
+        }
+        NodeKind::MonoLeaf => {
+          node.off = 0;
         }
         NodeKind::Uniform => {}
       }

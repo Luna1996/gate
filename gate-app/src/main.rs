@@ -5,6 +5,7 @@ mod debug_menu;
 mod edit;
 mod height_field;
 mod infinite_cubes;
+mod infinite_meadow;
 mod mc;
 mod obj_selftest;
 mod objects;
@@ -123,6 +124,7 @@ fn main() {
     .init_resource::<MouseLock>()
     .init_resource::<height_field::MaterialDisplaceCache>()
     .init_resource::<infinite_cubes::Streaming>()
+    .init_resource::<mc::deco_sync::DecoSync>()
     .init_resource::<water::WaterSim>()
     .init_resource::<FpsOverlayVisible>()
     .init_resource::<FpsWindow>()
@@ -172,6 +174,10 @@ fn main() {
   #[cfg(feature = "profile")]
   app.add_systems(Update, tracy_frame_mark);
   app.add_systems(Update, infinite_cubes::stream_chunks);
+  app.add_systems(
+    Update,
+    mc::deco_sync::sync_decorations.after(voxel_edit_input).after(physics::step_physics),
+  );
   app.add_systems(Update, water::tick_water);
   app.add_systems(Update, water::advance_water_time);
   app.add_systems(

@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod deco_sync;
 pub mod local;
 pub mod lod;
 pub mod material;
@@ -76,7 +77,7 @@ pub fn build(
   );
   let stamp = lod::stamp(world.dir());
   let pbr = Arc::new(voxel::PbrMap::new(&pbr::data(&assets).ids));
-  let city = Arc::new(source::McCity::new(world, assets, pool, pbr));
+  let city = Arc::new(source::McCity::new(world, assets, pool, pbr, grid.voxel_per_meter()));
   let lod_path = lod::path_for(GREEN_FIELD);
   match lod::load(&lod_path, stamp) {
     Ok(f) => city.install_lod(f),

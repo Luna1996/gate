@@ -189,6 +189,8 @@ pub struct Streaming {
   pub unload_radius: i32,
   pub coarse_radius: i32,
   pub coarse_height: i32,
+  pub detail_full_chunks: i32,
+  pub detail_fine_chunks: i32,
   pub mount_words: usize,
   pub mount_count: usize,
   pub request_bytes: usize,
@@ -222,6 +224,8 @@ impl Default for Streaming {
       unload_radius: 3,
       coarse_radius: 3,
       coarse_height: 3,
+      detail_full_chunks: DETAIL_FULL_CHUNKS,
+      detail_fine_chunks: DETAIL_FINE_CHUNKS,
       mount_words: 1024 * 1024,
       mount_count: 48,
       request_bytes: DEFAULT_REQUEST_BYTES,
@@ -354,6 +358,7 @@ pub fn stream_chunks(p: StreamChunksParams) {
     stream.mount_words,
     stream.mount_count,
   );
+  let (full_chunks, fine_chunks) = (stream.detail_full_chunks, stream.detail_fine_chunks);
   let (request_bytes, requests_load) = (stream.request_bytes, stream.requests_load);
   let far_max = stream.far_levels_max;
   let cap = gate_render::pool_capacity_chunks(request_bytes);
@@ -511,6 +516,8 @@ pub fn stream_chunks(p: StreamChunksParams) {
               coarse_radius: coarse_r,
               coarse_height: ch,
               forward,
+              full_chunks,
+              fine_chunks,
             },
             cap_main,
             &requests,
@@ -549,7 +556,7 @@ pub fn stream_chunks(p: StreamChunksParams) {
               if !t.cmpge(IVec3::ZERO).all() || !t.cmplt(scope.w_dims).all() {
                 continue;
               }
-              let want = preload_detail(c, scope.center);
+              let want = preload_detail(c, scope.center, full_chunks, fine_chunks);
               if have(c, want) || st.demand_set.contains(&ChunkCoord(c)) {
                 continue;
               }
@@ -1077,6 +1084,8 @@ struct GenScope {
   coarse_radius: i32,
   coarse_height: i32,
   forward: Vec3,
+  full_chunks: i32,
+  fine_chunks: i32,
 }
 
 const VIEW_COS: f32 = 0.5;
@@ -1088,6 +1097,9 @@ const FAR_PRELOAD_INNER: i32 = crate::mc::NEAR_COVER_CHUNKS / FAR_SCALES[0] - 2;
 const PRELOAD_FULL_CHUNKS: i32 = 8;
 
 const PRELOAD_FINE_CHUNKS: i32 = 16;
+
+pub(crate) const DETAIL_FULL_CHUNKS: i32 = PRELOAD_FULL_CHUNKS;
+pub(crate) const DETAIL_FINE_CHUNKS: i32 = PRELOAD_FINE_CHUNKS;
 
 const FAR_PRELOAD_OUTER: i32 = gate_render::brickmap::wire::CHUNK_INDEX_CAP as i32 / 2 - 1;
 const _: () = assert!(
@@ -1133,11 +1145,11 @@ fn plan_key(c: IVec3, center: IVec3, forward: Vec3) -> (i32, i32, i32, i32, i32)
   (d.length_squared(), off, c.x, c.y, c.z)
 }
 
-fn preload_detail(c: IVec3, center: IVec3) -> Detail {
+fn preload_detail(c: IVec3, center: IVec3, full_chunks: i32, fine_chunks: i32) -> Detail {
   let dm = (c - center).abs().max_element();
-  if dm <= PRELOAD_FULL_CHUNKS {
+  if dm <= full_chunks {
     Detail::FULL
-  } else if dm <= PRELOAD_FINE_CHUNKS {
+  } else if dm <= fine_chunks {
     Detail::FINE
   } else {
     Detail::COARSE
@@ -1159,8 +1171,17 @@ fn plan_generation(
   requests: &[gate_render::LodRequest],
   have: impl Fn(IVec3, Detail) -> bool,
 ) -> (Vec<(IVec3, Detail)>, usize) {
-  let GenScope { center, w_origin, w_dims, load_radius, coarse_radius, coarse_height, forward } =
-    scope;
+  let GenScope {
+    center,
+    w_origin,
+    w_dims,
+    load_radius,
+    coarse_radius,
+    coarse_height,
+    forward,
+    full_chunks,
+    fine_chunks,
+  } = scope;
   let in_window = |c: IVec3| {
     let t = c - w_origin;
     t.cmpge(IVec3::ZERO).all() && t.cmplt(w_dims).all()
@@ -1195,7 +1216,7 @@ fn plan_generation(
         seen[w] |= m;
       }
     }
-    let detail_for = |c: IVec3| preload_detail(c, center);
+    let detail_for = |c: IVec3| preload_detail(c, center, full_chunks, fine_chunks);
     let mut todo: Vec<IVec3> = Vec::new();
     let mut push = |c: IVec3, todo: &mut Vec<IVec3>| {
       if !in_window(c) || have(c, detail_for(c)) {

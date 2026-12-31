@@ -125,6 +125,7 @@ fn apply_world_model_options(model: &mut MenuFile) {
   let mut options = crate::vox_scene::scan_vox_models();
   options.push(crate::scene::CUBE_IN_VOID.to_string());
   options.push(crate::scene::INFINITE_CUBES.to_string());
+  options.push(crate::scene::INFINITE_MEADOW.to_string());
   options.push(crate::scene::GLASS_TEST.to_string());
   options.push(crate::scene::GLASS_SLAB.to_string());
   options.push(crate::scene::WATER_TEST.to_string());

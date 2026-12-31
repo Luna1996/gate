@@ -87,6 +87,7 @@ pub struct PaletteEntry {
   pub transmission: u8,
   pub flags: PaletteFlags,
   pub metallic: u8,
+  pub foliage: u8,
 }
 
 impl Default for PaletteEntry {
@@ -98,6 +99,7 @@ impl Default for PaletteEntry {
       transmission: 0,
       flags: PaletteFlags::default(),
       metallic: 0,
+      foliage: 0,
     }
   }
 }
@@ -111,6 +113,7 @@ impl PaletteEntry {
       transmission: (asset >> 8) as u8,
       flags: flags.union(PaletteFlags::IS_PBR),
       metallic: ov.specular,
+      foliage: 0,
     }
   }
 

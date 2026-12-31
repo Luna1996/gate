@@ -257,6 +257,8 @@ pub struct DdaViewUniform {
   pub lod: Vec4,
 
   pub dlss: Vec4,
+
+  pub wind: Vec4,
 }
 
 #[derive(Resource, Clone, Copy)]
@@ -289,6 +291,7 @@ impl DdaViewUniform {
         !DDA_DIR_LUT as u32 as f32,
       ),
       dlss: Vec4::ZERO,
+      wind: Vec4::ZERO,
     }
   }
 }
@@ -674,6 +677,7 @@ impl Plugin for BrickMapDdaPlugin {
     render_app.insert_resource(dda_source);
     render_app.init_resource::<DlssBlitSource>();
     render_app.init_resource::<DdaColorView>();
+    render_app.init_resource::<crate::deco::DecoGpu>();
     render_app
       .add_systems(bevy::render::ExtractSchedule, extract_camera_config)
       .add_systems(
@@ -711,11 +715,13 @@ fn extract_camera_config(
   cfg: Option<bevy::render::Extract<bevy::ecs::system::Res<crate::brickmap::DdaCameraConfig>>>,
   scale: Option<bevy::render::Extract<bevy::ecs::system::Res<RenderScale>>>,
   dlss: Option<bevy::render::Extract<bevy::ecs::system::Res<DlssFrame>>>,
+  time: Option<bevy::render::Extract<bevy::ecs::system::Res<Time>>>,
 ) {
   let Some(cfg) = cfg else { return };
   let render_h =
     scale.as_deref().map(|s| s.size.y as f32).unwrap_or(crate::consts::VIEW_SIZE.y as f32);
   let mut uniform = DdaViewUniform::from_cfg(&cfg, render_h);
+  uniform.wind = Vec4::new(0.0, 0.0, 0.0, time.as_deref().map_or(0.0, |t| t.elapsed_secs()));
   if let Some(frame) = dlss.as_deref() {
     let render_w = scale.as_deref().map(|s| s.size).unwrap_or(crate::consts::VIEW_SIZE);
     let j = frame.jitter(render_w);
@@ -774,6 +780,7 @@ fn post_layout() -> BindGroupLayoutDescriptor {
         },
         count: None,
       },
+      texture(46),
     ],
   )
 }
@@ -1377,6 +1384,8 @@ pub(crate) struct PrepareDdaBindGroupsParams<'w, 's> {
   cloud_gpu: Option<ResMut<'w, crate::cloud::CloudGpu>>,
   lighting: Option<Res<'w, LightingTheme>>,
   light_gpu: Option<ResMut<'w, LightPoolGpu>>,
+  gi_gpu: Option<ResMut<'w, crate::gi::GiGpu>>,
+  gi_settings: Option<Res<'w, crate::gi::GiSettings>>,
   render_device: Res<'w, RenderDevice>,
   pipeline_cache: Res<'w, PipelineCache>,
   queue: Res<'w, RenderQueue>,
@@ -1384,6 +1393,8 @@ pub(crate) struct PrepareDdaBindGroupsParams<'w, 's> {
   tune: DdaTune<'w>,
   beam_cache: ResMut<'w, AuxTexCache>,
   dlss_src: Res<'w, DlssBlitSource>,
+  deco: ResMut<'w, crate::deco::DecoGpu>,
+  deco_snap: Option<Res<'w, crate::deco::DecoSnapshot>>,
   rt: Option<Res<'w, crate::rt::RtWorld>>,
 }
 
@@ -1401,7 +1412,9 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     cloud_set,
     mut cloud_gpu,
     lighting,
-    light_gpu,
+    mut light_gpu,
+    mut gi_gpu,
+    gi_settings,
     render_device,
     pipeline_cache,
     queue,
@@ -1409,6 +1422,8 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     tune,
     mut beam_cache,
     dlss_src,
+    mut deco,
+    deco_snap,
     rt,
   } = p;
   let Some(images) = images else {
@@ -1427,6 +1442,8 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     bevy::log::info_once!("DDA prepare: GpuImage not ready");
     return;
   };
+  deco.ensure_pipeline(&render_device, wgpu::TextureFormat::Rgba16Float);
+  deco.ensure_target(&render_device, crate::consts::VIEW_SIZE.x, crate::consts::VIEW_SIZE.y);
 
   let mut u = UniformBuffer::from(*view_uniform);
   u.write_buffer(&render_device, &queue);
@@ -1882,12 +1899,20 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     (None, None)
   };
 
-  let post_bgs = if let (Some(hdr), Some(bloom_a), Some(bloom_b), Some(sampler), Some(post_buf)) = (
+  let post_bgs = if let (
+    Some(hdr),
+    Some(bloom_a),
+    Some(bloom_b),
+    Some(sampler),
+    Some(post_buf),
+    Some(deco_view),
+  ) = (
     beam_cache.hdr_scene_view.as_ref(),
     beam_cache.bloom_a_view.as_ref(),
     beam_cache.bloom_b_view.as_ref(),
     beam_cache.post_sampler.as_ref(),
     beam_cache.post_buf.as_ref(),
+    deco.color_view.as_ref(),
   ) {
     let layout = pipeline_cache.get_bind_group_layout(&pipelines.post_layout);
     let post_u = post_buf.binding().expect("post uniform");
@@ -1903,6 +1928,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
           BindGroupEntry { binding: 43, resource: BindingResource::TextureView(target) },
           BindGroupEntry { binding: 44, resource: BindingResource::Sampler(sampler) },
           BindGroupEntry { binding: 45, resource: post_u.clone() },
+          BindGroupEntry { binding: 46, resource: BindingResource::TextureView(deco_view) },
         ],
       )
     };
@@ -2055,7 +2081,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     bevy::log::info_once!("DDA prepare: no LightingTheme");
     return;
   };
-  let Some(mut lp) = light_gpu else {
+  let Some(lp) = light_gpu.as_mut() else {
     bevy::log::info_once!("DDA prepare: no LightPoolGpu");
     return;
   };
@@ -2089,6 +2115,210 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     min_filter: FilterMode::Linear,
     ..default()
   });
+  let wgpu_dev = render_device.wgpu_device();
+  if let Some(snap) = deco_snap.as_deref()
+    && deco.rev != snap.rev
+  {
+    deco.rev = snap.rev;
+    let cap = snap.capacity as u64;
+    let inst_need = cap * std::mem::size_of::<crate::deco::DecoInstance>() as u64;
+    if inst_need > 0 {
+      let grow = deco.instance_buf.as_ref().is_none_or(|b| b.size() < inst_need);
+      if grow {
+        deco.instance_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+          label: Some("gate_deco_instances"),
+          size: inst_need,
+          usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+          mapped_at_creation: false,
+        }));
+      }
+      if let Some(buf) = deco.instance_buf.as_ref() {
+        if let Some(full) = snap.full.as_deref() {
+          queue.write_buffer(buf, 0, bytemuck::cast_slice(full));
+        } else {
+          for u in &snap.updates {
+            let offset = u.offset as u64 * std::mem::size_of::<crate::deco::DecoInstance>() as u64;
+            queue.write_buffer(buf, offset, bytemuck::cast_slice(&u.instances));
+          }
+        }
+      }
+      let vis_need = cap * 4;
+      if deco.visible_buf.as_ref().is_none_or(|b| b.size() < vis_need) {
+        deco.visible_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+          label: Some("gate_deco_visible"),
+          size: vis_need,
+          usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+          mapped_at_creation: false,
+        }));
+      }
+      let shade_need = cap * 16;
+      if deco.shade_buf.as_ref().is_none_or(|b| b.size() < shade_need) {
+        deco.shade_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+          label: Some("gate_deco_shades"),
+          size: shade_need.max(16),
+          usage: wgpu::BufferUsages::STORAGE,
+          mapped_at_creation: false,
+        }));
+      }
+    }
+    deco.count = snap.count;
+    let tile_bytes =
+      snap.tiles.len().max(1) as u64 * std::mem::size_of::<crate::deco::DecoTile>() as u64;
+    if deco.tile_buf.as_ref().is_none_or(|b| b.size() < tile_bytes) {
+      deco.tile_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gate_deco_tiles"),
+        size: tile_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+      }));
+    }
+    if let Some(buf) = deco.tile_buf.as_ref()
+      && !snap.tiles.is_empty()
+    {
+      queue.write_buffer(buf, 0, bytemuck::cast_slice(&snap.tiles));
+    }
+    deco.tile_count = snap.tiles.len() as u32;
+    if deco.args_buf.is_none() {
+      deco.args_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gate_deco_args"),
+        size: 16,
+        usage: wgpu::BufferUsages::INDIRECT
+          | wgpu::BufferUsages::STORAGE
+          | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+      }));
+    }
+  }
+  {
+    if let (Some(gi_gpu), Some(gi_settings)) = (gi_gpu.as_mut(), gi_settings.as_deref()) {
+      gi_gpu.prepare_storage(&render_device, &queue, gi_settings, scale.size);
+    }
+    let vp = view_uniform.view_proj.to_cols_array_2d();
+    let uniform = crate::deco::DecoUniform {
+      view_proj: vp,
+      inv_view_proj: view_uniform.inv_view_proj.to_cols_array_2d(),
+      cam_time: [
+        view_uniform.cam_pos_voxel.x,
+        view_uniform.cam_pos_voxel.y,
+        view_uniform.cam_pos_voxel.z,
+        view_uniform.wind.w,
+      ],
+      screen: [
+        crate::consts::VIEW_SIZE.x as f32,
+        crate::consts::VIEW_SIZE.y as f32,
+        deco.count as f32,
+        deco.tile_count as f32,
+      ],
+      sun: [0.392, 0.737, 0.552, 0.0],
+      sun_col: [1.0, 0.92, 0.78, 0.0],
+      sky_col: [0.36, 0.44, 0.56, 0.0],
+      lod: [view_uniform.lod.x, view_uniform.lod.y, view_uniform.lod.z, view_uniform.lod.w],
+      planes: crate::deco::cull_planes(&vp),
+    };
+    if deco.uniform_buf.is_none() {
+      deco.uniform_buf = Some(wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gate_deco_uniform"),
+        size: std::mem::size_of::<crate::deco::DecoUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+      }));
+    }
+    let ubuf = deco.uniform_buf.as_ref().unwrap();
+    queue.write_buffer(ubuf, 0, bytemuck::bytes_of(&uniform));
+    let mut next_bg = None;
+    let mut next_cull_bg = None;
+    let gi_gpu = gi_gpu.as_deref();
+    if let (
+      Some(layout),
+      Some(ibuf),
+      Some(vbuf),
+      Some(sbuf),
+      Some(abuf),
+      Some(tbuf),
+      Some(dda_vis),
+      Some(gi_gpu),
+      Some(light_gpu),
+      Some(hdr_scene),
+    ) = (
+      deco.layout.as_ref(),
+      deco.instance_buf.as_ref(),
+      deco.visible_buf.as_ref(),
+      deco.shade_buf.as_ref(),
+      deco.args_buf.as_ref(),
+      deco.tile_buf.as_ref(),
+      beam_cache.perf_vis_view.as_ref(),
+      gi_gpu.as_ref(),
+      light_gpu.as_ref(),
+      beam_cache.hdr_scene_view.as_ref(),
+    ) {
+      let grid_buf: &wgpu::Buffer = &gpu.grid_descs_buf;
+      let dda_vis_w: &wgpu::TextureView = dda_vis;
+      if let Some((irc_buf, irc_key_buf)) = gi_gpu.irc_buffers() {
+        let gi_ubuf = gi_gpu.uniform.buffer().expect("GI uniform");
+        let light_ubuf = light_gpu.0.buffer().expect("LightPool uniform");
+        next_bg = Some(wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+          label: Some("gate_deco_bg"),
+          layout,
+          entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: grid_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+              binding: 3,
+              resource: wgpu::BindingResource::TextureView(dda_vis_w),
+            },
+            wgpu::BindGroupEntry { binding: 5, resource: vbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: gi_ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 9, resource: light_ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: irc_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 11, resource: irc_key_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 12, resource: sbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 13, resource: eye_buf.as_entire_binding() },
+          ],
+        }));
+        if let Some(clayout) = deco.cull_layout.as_ref()
+          && let Some((pending_buf, pending_count_buf)) = gi_gpu.sun_pending_buffers()
+        {
+          next_cull_bg = Some(wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gate_deco_cull_bg"),
+            layout: clayout,
+            entries: &[
+              wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 1, resource: ibuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 2, resource: grid_buf.as_entire_binding() },
+              wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(dda_vis_w),
+              },
+              wgpu::BindGroupEntry { binding: 4, resource: pending_buf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 6, resource: abuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 7, resource: vbuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 8, resource: gi_ubuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 9, resource: light_ubuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 10, resource: irc_buf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 11, resource: irc_key_buf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 12, resource: sbuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 13, resource: eye_buf.as_entire_binding() },
+              wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(hdr_scene),
+              },
+              wgpu::BindGroupEntry {
+                binding: 15,
+                resource: gpu.obj_pose_rev_buf.as_entire_binding(),
+              },
+              wgpu::BindGroupEntry { binding: 16, resource: tbuf.as_entire_binding() },
+              wgpu::BindGroupEntry { binding: 17, resource: pending_count_buf.as_entire_binding() },
+            ],
+          }));
+        }
+      }
+    }
+    deco.bind_group = next_bg;
+    if next_cull_bg.is_some() {
+      deco.cull_bind_group = next_cull_bg;
+    }
+  }
   let blit_view = dlss_src.0.as_ref().map_or(&tex_view.texture_view, |v| v.as_ref());
   let blit_bg = render_device.create_bind_group(
     None,
@@ -2186,6 +2416,7 @@ pub(crate) struct DispatchDdaParams<'w, 's> {
   fog: crate::volumetric::FogRes<'w>,
   cloud: Option<Res<'w, crate::cloud::CloudGpu>>,
   aux: Option<Res<'w, AuxTexCache>>,
+  deco: Option<Res<'w, crate::deco::DecoGpu>>,
   pipeline_cache: Res<'w, PipelineCache>,
   pipelines: Res<'w, DdaPipelines>,
   gate: Res<'w, crate::pipe_cache::GatePipeCache>,
@@ -2255,6 +2486,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
     fog,
     cloud,
     aux,
+    deco,
     pipeline_cache,
     pipelines,
     gate,
@@ -2760,6 +2992,72 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
         pass.dispatch_workgroups(gxc, gyc, 1);
       },
     );
+  }
+
+  if let Some((_, pending_count)) = bg4.sun_pending_buffers() {
+    ctx.command_encoder().clear_buffer(pending_count, 0, Some(4));
+  }
+
+  if let Some(deco) = deco.as_deref()
+    && deco.tile_count > 0
+    && let (Some(cpipe), Some(dbg), Some(args)) =
+      (deco.cull_pipeline.as_ref(), deco.cull_bind_group.as_ref(), deco.args_buf.as_ref())
+  {
+    let enc = ctx.command_encoder();
+    enc.clear_buffer(args, 0, Some(8));
+    crate::profiler::gpu_compute_pass(&mut profiler, enc, "gate_deco_cull", |pass| {
+      pass.set_pipeline(cpipe);
+      pass.set_bind_group(0, dbg, &[]);
+      let tile_x = deco.tile_count.min(65535);
+      pass.dispatch_workgroups(tile_x, deco.tile_count.div_ceil(tile_x), 1);
+    });
+  }
+
+  if let Some(deco) = deco.as_deref()
+    && let (Some(dpipe), Some(dbg), Some(dview), Some(zview)) = (
+      deco.pipeline.as_ref(),
+      deco.bind_group.as_ref(),
+      deco.color_view.as_ref(),
+      deco.depth_view.as_ref(),
+    )
+  {
+    let dview_w: &wgpu::TextureView = dview;
+    let zview_w: &wgpu::TextureView = zview;
+    let enc = ctx.command_encoder();
+    crate::profiler::gpu_encoder_scope(&mut profiler, enc, "gate_deco", |enc| {
+      let mut pass = enc
+        .begin_render_pass(&RenderPassDescriptor {
+          label: Some("gate_deco"),
+          color_attachments: &[Some(RenderPassColorAttachment {
+            view: dview_w,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+              load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+              store: StoreOp::Store,
+            },
+          })],
+          depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: zview_w,
+            depth_ops: Some(wgpu::Operations {
+              load: wgpu::LoadOp::Clear(1.0),
+              store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+          }),
+          timestamp_writes: None,
+          occlusion_query_set: None,
+          multiview_mask: None,
+        })
+        .forget_lifetime();
+      pass.set_pipeline(dpipe);
+      pass.set_bind_group(0, dbg, &[]);
+      if deco.count > 0
+        && let Some(args) = deco.args_buf.as_ref()
+      {
+        pass.draw_indirect(args, 0);
+      }
+    });
   }
 
   let post_bgs = aux.as_ref().and_then(|a| {

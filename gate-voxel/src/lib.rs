@@ -1,5 +1,6 @@
 pub mod chunk_tree;
 pub mod coords;
+pub mod deco;
 pub mod dirty;
 pub mod palette;
 pub mod produce;
@@ -12,9 +13,11 @@ pub use coords::{
 };
 
 pub use chunk_tree::{
-  BrickState, ChunkTree, LEAF_INLINE_WORDS, LEAF_VOXELS_PER_WORD, NODE_OFFSET_NONE, NodeDesc,
-  NodeLayout, NodeView, ROOT_WIRE_WORDS, TreeDirty, leaf_rep_palette, pack_palette_word,
+  BrickState, ChunkTree, LEAF_INLINE_WORDS, LEAF_VOXELS_PER_WORD, MONO_LEAF_TAG, NODE_OFFSET_NONE,
+  NodeDesc, NodeLayout, NodeView, ROOT_WIRE_WORDS, TreeDirty, leaf_rep_palette, pack_palette_word,
 };
+
+pub use deco::{DecoParams, DecoVoxels, Decoration};
 
 pub use dirty::DirtyTracker;
 

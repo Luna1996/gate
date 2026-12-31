@@ -561,7 +561,7 @@ impl VolumeGrid {
           continue;
         }
         changed += 1;
-        tree.is_empty()
+        !tree.has_voxel_content()
       };
       if emptied {
         self.chunks.remove(&cc);
@@ -651,7 +651,7 @@ impl VolumeGrid {
     let local = voxel.in_chunk();
     let tree = self.chunks.get_mut(&chunk)?;
     if tree.clear_voxel(local.x, local.y, local.z) {
-      if tree.is_empty() {
+      if !tree.has_voxel_content() {
         self.chunks.remove(&chunk);
         self.mark_empty_chunk(chunk);
       }

@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use gate_voxel::{ChunkCoord, ChunkSource, ChunkTree, Detail, PaletteEntry, PaletteId};
+use gate_voxel::{
+  ChunkCoord, ChunkSource, ChunkTree, DecoParams, Decoration, Detail, PaletteEntry, PaletteId,
+};
 use glam::IVec3;
 
 use super::assets::Assets;
@@ -29,19 +31,29 @@ pub struct McCity {
   assets: Arc<Assets>,
   pool: Arc<Pool>,
   pbr: Arc<PbrMap>,
-  plans: Mutex<HashMap<String, Option<Arc<BlockPlan>>>>,
+  voxel_per_meter: f32,
+  plans: PlanCache,
   lod: lod::Cell,
   water: Mutex<Option<(PaletteId, i32)>>,
   produced: Mutex<usize>,
 }
 
+type PlanCache = Mutex<HashMap<(String, u32), Option<Arc<BlockPlan>>>>;
+
 impl McCity {
-  pub fn new(world: Arc<World>, assets: Arc<Assets>, pool: Arc<Pool>, pbr: Arc<PbrMap>) -> Self {
+  pub fn new(
+    world: Arc<World>,
+    assets: Arc<Assets>,
+    pool: Arc<Pool>,
+    pbr: Arc<PbrMap>,
+    voxel_per_meter: f32,
+  ) -> Self {
     Self {
       world,
       assets,
       pool,
       pbr,
+      voxel_per_meter,
       plans: Mutex::new(HashMap::new()),
       lod: Arc::new(std::sync::RwLock::new(None)),
       water: Mutex::new(None),
@@ -50,11 +62,15 @@ impl McCity {
   }
 
   pub fn plan_for(&self, st: &BlockState) -> Option<Arc<BlockPlan>> {
-    let key = st.key();
+    self.plan_for_variant(st, 0)
+  }
+
+  fn plan_for_variant(&self, st: &BlockState, variant: u32) -> Option<Arc<BlockPlan>> {
+    let key = (st.key(), variant);
     if let Some(hit) = self.plans.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
       return hit.clone();
     }
-    let built = voxel::plan(&self.assets, &self.pool, st, &self.pbr);
+    let built = voxel::plan(&self.assets, &self.pool, st, &self.pbr, variant);
     self.plans.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
     built
   }
@@ -219,26 +235,82 @@ impl ChunkSource for McCity {
 
     let grain = detail.grain();
     let mut tree = ChunkTree::empty();
+    let mut decos: Vec<Decoration> = Vec::new();
+    let mut normal_sampler = NormalSampler {
+      world: &self.world,
+      city: self,
+      section: [cx, sy, cz],
+      states: &states,
+      plans: &plans,
+      cache: HashMap::new(),
+    };
     match grain {
       1 | 4 => {
         for (i, &pi) in states.iter().enumerate() {
-          let Some(plan) = plans.get(pi as usize).and_then(|p| p.clone()) else { continue };
+          let Some(base) = plans.get(pi as usize).and_then(|p| p.clone()) else { continue };
           let org = block_origin(i);
+          let b = org / SEC;
+          let (gx, gy, gz) = (cx * 16 + b.x, sy * 16 + b.y, cz * 16 + b.z);
+          let plan = if base.foliage == 1 {
+            let variant = if detail == Detail::FULL && leaf_exposed(i, &states, &plans) {
+              voxel::block_seed(gx, gy, gz, 1) % voxel::LEAF_VARIANTS
+            } else {
+              voxel::LEAF_NO_CARVE
+            };
+            let Some(p) = self.plan_for_variant(&sec.palette[pi as usize], variant) else {
+              continue;
+            };
+            p
+          } else {
+            base
+          };
+          tree.set_block_foliage(i, plan.foliage);
+          tree.set_block_solid(i, true);
           for f in &plan.fills {
             apply(&mut tree, org, f);
+          }
+          if plan.foliage != 0 {
+            let seed = voxel::block_seed(gx, gy, gz, plan.foliage);
+            let params = DecoParams::of_foliage(plan.foliage).in_voxels(self.voxel_per_meter);
+            for (face, d) in BLOCK_FACE_DIRS.iter().enumerate() {
+              let nb = IVec3::new(b.x + d[0], b.y + d[1], b.z + d[2]);
+              if !solid_at(nb, &plans, &states) {
+                let mut normal_at = |local: [i32; 3]| {
+                  normal_sampler.normal([
+                    gx * 16 + local[0],
+                    gy * 16 + local[1],
+                    gz * 16 + local[2],
+                  ])
+                };
+                let face_deco = voxel::DecoFace {
+                  org: org.to_array(),
+                  face,
+                  solid: &plan.face_solid[face],
+                  colors: &plan.face_colors[face * 768..(face + 1) * 768],
+                  seed,
+                  base: plan.foliage_rgb,
+                };
+                voxel::face_decos(&face_deco, &params, &mut normal_at, &mut decos);
+              }
+            }
           }
         }
       }
       16 => {
         for (i, &pi) in states.iter().enumerate() {
           let Some(plan) = plans.get(pi as usize).and_then(|p| p.clone()) else { continue };
+          tree.set_block_foliage(i, plan.foliage);
           if plan.rep.is_air() {
             continue;
           }
+          tree.set_block_solid(i, true);
           tree.fill_brick(block_origin(i).to_array(), SEC, plan.rep);
         }
       }
       _ => coarse(&mut tree, &states, &plans, grain),
+    }
+    if !decos.is_empty() {
+      tree.set_decorations(decos);
     }
     let n = {
       let mut g = self.produced.lock().unwrap_or_else(|e| e.into_inner());
@@ -274,8 +346,14 @@ fn block_origin(i: usize) -> IVec3 {
 }
 
 fn apply(tree: &mut ChunkTree, org: IVec3, f: &Fill) {
-  let Fill::Brick { off, extent, id } = f;
-  tree.fill_brick((org + IVec3::from(*off)).to_array(), *extent, *id);
+  match f {
+    Fill::Brick { off, extent, id } => {
+      tree.fill_brick((org + IVec3::from(*off)).to_array(), *extent, *id);
+    }
+    Fill::Mask { off, inside, id } => {
+      tree.set_brick_voxels((org + IVec3::from(*off)).to_array(), *inside, *id);
+    }
+  }
 }
 
 fn coarse(tree: &mut ChunkTree, states: &[u16], plans: &[Option<Arc<BlockPlan>>], grain: i32) {
@@ -316,4 +394,111 @@ fn group_rep(buf: &[PaletteId]) -> Option<PaletteId> {
     return None;
   }
   voxel::rep_of(buf)
+}
+
+const BLOCK_FACE_DIRS: [[i32; 3]; 6] =
+  [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+fn solid_at(b: IVec3, plans: &[Option<Arc<BlockPlan>>], states: &[u16]) -> bool {
+  if !(0..16).contains(&b.x) || !(0..16).contains(&b.y) || !(0..16).contains(&b.z) {
+    return false;
+  }
+  let i = (b.y * 256 + b.z * 16 + b.x) as usize;
+  plans.get(states[i] as usize).and_then(|p| p.as_deref()).is_some_and(|p| p.occludes)
+}
+
+fn leaf_exposed(i: usize, states: &[u16], plans: &[Option<Arc<BlockPlan>>]) -> bool {
+  let p = IVec3::new((i % 16) as i32, (i / 256) as i32, ((i / 16) % 16) as i32);
+  for d in BLOCK_FACE_DIRS {
+    let n = IVec3::new(p.x + d[0], p.y + d[1], p.z + d[2]);
+    if !(0..16).contains(&n.x) || !(0..16).contains(&n.y) || !(0..16).contains(&n.z) {
+      return true;
+    }
+    if !solid_at(n, plans, states) {
+      return true;
+    }
+  }
+  false
+}
+
+struct CachedSection {
+  states: Vec<u16>,
+  plans: Vec<Option<Arc<BlockPlan>>>,
+}
+
+struct NormalSampler<'a> {
+  world: &'a World,
+  city: &'a McCity,
+  section: [i32; 3],
+  states: &'a [u16],
+  plans: &'a [Option<Arc<BlockPlan>>],
+  cache: HashMap<[i32; 3], CachedSection>,
+}
+
+fn mask_solid(
+  states: &[u16],
+  plans: &[Option<Arc<BlockPlan>>],
+  local: [i32; 3],
+  face: usize,
+  bit: usize,
+) -> bool {
+  let idx = (local[0] + local[2] * 16 + local[1] * 256) as usize;
+  let Some(state) = states.get(idx).copied() else { return false };
+  let Some(plan) = plans.get(state as usize).and_then(|p| p.as_deref()) else { return false };
+  (plan.face_normal_solid[face][bit / 64] >> (bit % 64)) & 1 != 0
+}
+
+impl NormalSampler<'_> {
+  fn cached(&mut self, key: [i32; 3]) -> Option<&CachedSection> {
+    if !self.cache.contains_key(&key) {
+      let mut cached = CachedSection { states: Vec::new(), plans: Vec::new() };
+      if let Some(chunk) = self.world.chunk(key[0], key[2])
+        && let Some(section) = chunk.section(key[1])
+        && !section.is_empty_layer()
+      {
+        let plans: Vec<Option<Arc<BlockPlan>>> =
+          section.palette.iter().map(|state| self.city.plan_for(state)).collect();
+        let mut states = Vec::new();
+        section.unpack_into(&mut states);
+        cached = CachedSection { states, plans };
+      }
+      self.cache.insert(key, cached);
+    }
+    self.cache.get(&key)
+  }
+
+  fn solid(&mut self, p: [i32; 3], root: [i32; 3]) -> bool {
+    let pb = [p[0].div_euclid(16), p[1].div_euclid(16), p[2].div_euclid(16)];
+    let rb = [root[0].div_euclid(16), root[1].div_euclid(16), root[2].div_euclid(16)];
+    if pb == rb {
+      return true;
+    }
+    let axis = if pb[0] != rb[0] {
+      0
+    } else if pb[1] != rb[1] {
+      1
+    } else {
+      2
+    };
+    let face = if pb[axis] > rb[axis] { axis * 2 } else { axis * 2 + 1 };
+    let (x, y, z) = (p[0].rem_euclid(16), p[1].rem_euclid(16), p[2].rem_euclid(16));
+    let (u, v) = match face {
+      0 | 1 => (y, z),
+      2 | 3 => (x, z),
+      _ => (x, y),
+    };
+    let bit = (v * 16 + u) as usize;
+    let sb = [pb[0].div_euclid(16), pb[1].div_euclid(16), pb[2].div_euclid(16)];
+    let local = [pb[0] - sb[0] * 16, pb[1] - sb[1] * 16, pb[2] - sb[2] * 16];
+    if sb == self.section {
+      mask_solid(self.states, self.plans, local, face, bit)
+    } else {
+      let Some(cached) = self.cached(sb) else { return false };
+      mask_solid(&cached.states, &cached.plans, local, face, bit)
+    }
+  }
+
+  fn normal(&mut self, root: [i32; 3]) -> [f32; 3] {
+    voxel::implicit_normal(root, |p, root| self.solid(p, root))
+  }
 }

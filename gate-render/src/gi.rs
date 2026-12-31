@@ -83,6 +83,7 @@ impl Default for GiSettings {
 }
 
 pub const LT_SLOTS: u64 = 1 << 17;
+pub const SUN_PENDING_CAP: u32 = 1 << 18;
 
 pub fn gi_bg0_layout() -> BindGroupLayoutDescriptor {
   use bevy::render::render_resource::*;
@@ -132,6 +133,8 @@ pub fn gi_bg5_layout() -> BindGroupLayoutDescriptor {
       buf(11),
       buf(12),
       buf(13),
+      buf(14),
+      buf(15),
     ],
   )
 }
@@ -179,6 +182,10 @@ pub struct GiGpu {
 
   irc_dirty_mark: Option<Buffer>,
 
+  sun_pending: Option<Buffer>,
+
+  sun_pending_count: Option<Buffer>,
+
   lt_tile: Option<Buffer>,
 
   lt_tile_key: Option<Buffer>,
@@ -211,6 +218,77 @@ pub struct GiGpu {
 impl GiGpu {
   pub fn irc_bind_group(&self) -> Option<&BindGroup> {
     self.bg5.as_ref()
+  }
+
+  pub fn irc_buffers(&self) -> Option<(&Buffer, &Buffer)> {
+    Some((self.irc.as_ref()?, self.irc_key.as_ref()?))
+  }
+
+  pub fn sun_pending_buffers(&self) -> Option<(&Buffer, &Buffer)> {
+    Some((self.sun_pending.as_ref()?, self.sun_pending_count.as_ref()?))
+  }
+
+  pub fn prepare_storage(
+    &mut self,
+    device: &bevy::render::renderer::RenderDevice,
+    queue: &bevy::render::renderer::RenderQueue,
+    settings: &GiSettings,
+    render_size: UVec2,
+  ) {
+    use bevy::render::render_resource::{BufferDescriptor, BufferUsages};
+    if self.uniform.buffer().is_none() {
+      self.uniform.write_buffer(device, queue);
+    }
+    let slots = settings.irc_slots(render_size);
+    let slots_tag = slots as u64 | ((settings.div() as u64) << 40);
+    if self.slots_tag == slots_tag {
+      return;
+    }
+    let c = crate::wesl_consts::gi_consts();
+    let make = |label: &str, bytes: u64| {
+      device.create_buffer(&BufferDescriptor {
+        label: Some(label),
+        size: bytes.max(4),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+      })
+    };
+    if self.slots_tag & 0xFF_FFFF != slots_tag & 0xFF_FFFF || self.irc.is_none() {
+      self.irc = Some(make("gate_gi_irc", slots as u64 * c.irc_words as u64 * 4));
+      self.irc_key = Some(make("gate_gi_irc_key", slots as u64 * 2 * 4));
+      let dirty = make("gate_gi_irc_dirty", (1 + slots as u64) * 4);
+      queue.write_buffer(&dirty, 0, &0u32.to_ne_bytes());
+      self.irc_dirty = Some(dirty);
+      self.irc_dirty_mark = Some(make("gate_gi_irc_dirty_mark", slots as u64 * 4));
+    }
+    if self.lt_tile.is_none() {
+      self.lt_tile = Some(make("gate_gi_lt_tile", LT_SLOTS * c.lt_tile_words as u64 * 4));
+      self.lt_tile_key = Some(make("gate_gi_lt_tile_key", LT_SLOTS * 2 * 4));
+      self.lt_node = Some(make("gate_gi_lt_node", LT_SLOTS * c.lt_node_words as u64 * 4));
+      self.lt_node_key = Some(make("gate_gi_lt_node_key", LT_SLOTS * 2 * 4));
+    }
+    self.stats = Some(make("gate_gi_stats", c.gi_stat_words as u64 * 4));
+    if self.sun_pending.is_none() {
+      self.sun_pending = Some(make("gate_gi_sun_pending", SUN_PENDING_CAP as u64 * 32));
+      self.sun_pending_count = Some(make("gate_gi_sun_pending_count", 4));
+    }
+    let merge = make("gate_gi_merge_req", (1 + GI_MERGE_SLOTS as u64 * GI_MERGE_WORDS as u64) * 4);
+    queue.write_buffer(&merge, 0, &0u32.to_ne_bytes());
+    self.gi_merge = Some(merge);
+    let lt_event = make("gate_lt_event", c.lt_event_words as u64 * 4);
+    queue.write_buffer(&lt_event, 0, &0u32.to_ne_bytes());
+    self.lt_event = Some(lt_event);
+    self.slots = slots;
+    self.slots_tag = slots_tag;
+    bevy::log::debug!(
+      target: "gate",
+      "GI 世界缓存 → {} 槽（{:.1} MB 键 {:.1} MB）| 光源瓦片 {} 槽 | GI 1/{}",
+      slots,
+      slots as f64 * c.irc_words as f64 * 4.0 / 1048576.0,
+      slots as f64 * 2.0 * 4.0 / 1048576.0,
+      LT_SLOTS,
+      settings.div(),
+    );
   }
 
   pub fn stats_buffer(&self) -> Option<&Buffer> {
@@ -349,6 +427,8 @@ fn queue_gi_pipelines(
     irc_key: None,
     irc_dirty: None,
     irc_dirty_mark: None,
+    sun_pending: None,
+    sun_pending_count: None,
     lt_tile: None,
     lt_tile_key: None,
     lt_node: None,
@@ -411,8 +491,7 @@ fn prepare_gi(p: PrepareGiParams) {
   gpu.frame = gpu.frame.wrapping_add(1);
 
   let render_size = scale.as_deref().map_or(crate::consts::VIEW_SIZE, |s| s.size);
-  let slots = settings.irc_slots(render_size);
-  let slots_tag = slots as u64 | ((settings.div() as u64) << 40);
+  gpu.prepare_storage(&device, &queue, &settings, render_size);
   let gi_size = settings.gi_size(render_size);
   if gpu.gi_size != gi_size || gpu.res_prev.is_none() {
     let c = crate::wesl_consts::gi_consts();
@@ -439,50 +518,6 @@ fn prepare_gi(p: PrepareGiParams) {
       bytes as f64 / 1048576.0,
     );
   }
-  if gpu.slots_tag != slots_tag {
-    let c = crate::wesl_consts::gi_consts();
-    let make = |label: &str, bytes: u64| {
-      device.create_buffer(&BufferDescriptor {
-        label: Some(label),
-        size: bytes.max(4),
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-      })
-    };
-    if gpu.slots_tag & 0xFF_FFFF != slots_tag & 0xFF_FFFF || gpu.irc.is_none() {
-      gpu.irc = Some(make("gate_gi_irc", slots as u64 * c.irc_words as u64 * 4));
-      gpu.irc_key = Some(make("gate_gi_irc_key", slots as u64 * 2 * 4));
-      let dirty = make("gate_gi_irc_dirty", (1 + slots as u64) * 4);
-      queue.write_buffer(&dirty, 0, &0u32.to_ne_bytes());
-      gpu.irc_dirty = Some(dirty);
-      gpu.irc_dirty_mark = Some(make("gate_gi_irc_dirty_mark", slots as u64 * 4));
-    }
-    if gpu.lt_tile.is_none() {
-      gpu.lt_tile = Some(make("gate_gi_lt_tile", LT_SLOTS * c.lt_tile_words as u64 * 4));
-      gpu.lt_tile_key = Some(make("gate_gi_lt_tile_key", LT_SLOTS * 2 * 4));
-      gpu.lt_node = Some(make("gate_gi_lt_node", LT_SLOTS * c.lt_node_words as u64 * 4));
-      gpu.lt_node_key = Some(make("gate_gi_lt_node_key", LT_SLOTS * 2 * 4));
-    }
-    gpu.stats = Some(make("gate_gi_stats", c.gi_stat_words as u64 * 4));
-    let merge = make("gate_gi_merge_req", (1 + GI_MERGE_SLOTS as u64 * GI_MERGE_WORDS as u64) * 4);
-    queue.write_buffer(&merge, 0, &0u32.to_ne_bytes());
-    gpu.gi_merge = Some(merge);
-    let lt_event = make("gate_lt_event", c.lt_event_words as u64 * 4);
-    queue.write_buffer(&lt_event, 0, &0u32.to_ne_bytes());
-    gpu.lt_event = Some(lt_event);
-    gpu.slots = slots;
-    gpu.slots_tag = slots_tag;
-    bevy::log::debug!(
-      target: "gate",
-      "GI 世界缓存 → {} 槽（{:.1} MB 键 {:.1} MB）| 光源瓦片 {} 槽 | GI 1/{}",
-      slots,
-      slots as f64 * c.irc_words as f64 * 4.0 / 1048576.0,
-      slots as f64 * 2.0 * 4.0 / 1048576.0,
-      LT_SLOTS,
-      settings.div(),
-    );
-  }
-
   let track = view.as_deref().map(|v| v.view_proj);
   let prev_track = gpu.prev_track;
   let moved = match (prev_track, track) {
@@ -561,6 +596,8 @@ fn prepare_gi(p: PrepareGiParams) {
     Some(rcur),
     Some(dirty),
     Some(dmark),
+    Some(sp),
+    Some(spc),
   ) = (
     gpu.irc.as_ref(),
     gpu.irc_key.as_ref(),
@@ -576,6 +613,8 @@ fn prepare_gi(p: PrepareGiParams) {
     gpu.res_cur.as_ref(),
     gpu.irc_dirty.as_ref(),
     gpu.irc_dirty_mark.as_ref(),
+    gpu.sun_pending.as_ref(),
+    gpu.sun_pending_count.as_ref(),
   )
   else {
     return;
@@ -598,6 +637,8 @@ fn prepare_gi(p: PrepareGiParams) {
       BindGroupEntry { binding: 11, resource: ev.as_entire_binding() },
       BindGroupEntry { binding: 12, resource: dmark.as_entire_binding() },
       BindGroupEntry { binding: 13, resource: dirty.as_entire_binding() },
+      BindGroupEntry { binding: 14, resource: sp.as_entire_binding() },
+      BindGroupEntry { binding: 15, resource: spc.as_entire_binding() },
     ],
   );
   gpu.bg5 = Some(bg5);

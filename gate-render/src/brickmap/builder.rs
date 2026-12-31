@@ -118,7 +118,7 @@ impl FreeRuns {
 }
 
 fn chunk_has_content(grid: &VolumeGrid, c: ChunkCoord) -> bool {
-  grid.chunk(c).is_some_and(|t| !t.is_empty())
+  grid.chunk(c).is_some_and(|t| t.has_voxel_content())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,9 @@ fn slot_words(buf: &[u32], base: usize, id: u32, level: u8, off: u32) -> usize {
   if off == NODE_NONE {
     return 0;
   }
-  wire_words_of(id, level, read_mask(buf, base + off as usize))
+  let at = base + off as usize;
+  let mono = level == 3 && (buf[at + 2] & 0xFFFF) == gate_voxel::MONO_LEAF_TAG;
+  wire_words_of(id, level, read_mask(buf, at), mono)
 }
 
 const NODE_SLOT_NONE: (u32, u8) = (NODE_OFFSET_NONE, 0);
@@ -159,10 +161,10 @@ pub struct ResidentEvent {
 const RESIDENT_LOG_CAP: usize = 1 << 20;
 
 #[inline]
-fn wire_words_of(id: u32, level: u8, mask: u64) -> usize {
+fn wire_words_of(id: u32, level: u8, mask: u64, mono: bool) -> usize {
   if id == 0 {
     ROOT_WIRE_WORDS
-  } else if mask == 0 {
+  } else if mask == 0 || (level == 3 && mono) {
     NODE_FIXED_WORDS
   } else if level == 3 {
     NODE_FIXED_WORDS + LEAF_INLINE_WORDS
@@ -518,7 +520,7 @@ impl BrickMapBuilder {
   }
 
   pub fn ensure_resident_tree(&mut self, coord: ChunkCoord, tree: &ChunkTree) -> bool {
-    if self.chunks.contains_key(&coord) || tree.is_empty() {
+    if self.chunks.contains_key(&coord) || !tree.has_voxel_content() {
       return false;
     }
     if chunk_index_pos(self.origin, self.dims, coord.0).is_none() {
@@ -692,7 +694,7 @@ impl BrickMapBuilder {
   }
 
   pub fn relayout_resident_tree(&mut self, coord: ChunkCoord, tree: &ChunkTree) -> bool {
-    if !self.chunks.contains_key(&coord) || tree.is_empty() {
+    if !self.chunks.contains_key(&coord) || !tree.has_voxel_content() {
       return false;
     }
     if chunk_index_pos(self.origin, self.dims, coord.0).is_none() {
@@ -766,16 +768,21 @@ impl BrickMapBuilder {
     id: u32,
     view: NodeView<'_>,
   ) {
-    let new_words = wire_words_of(id, level, view.mask);
+    let mono = level == 3 && tree.node_is_mono(id);
+    let new_words = wire_words_of(id, level, view.mask, mono);
     let (old_off, old_level) = slot.nodes[id as usize];
     let old_words = slot_words(&self.buffers.b_struct, slot.base, id, old_level, old_off);
 
     let mut out: Vec<u32> = Vec::with_capacity(new_words);
     out.push(view.mask as u32);
     out.push((view.mask >> 32) as u32);
-    out.push(pack_palette_word(view.palette, view.rep));
+    if mono {
+      out.push(gate_voxel::MONO_LEAF_TAG | ((view.palette.get() as u32) << 16));
+    } else {
+      out.push(pack_palette_word(view.palette, view.rep));
+    }
     if view.mask != 0 {
-      if level == 3 {
+      if level == 3 && !mono {
         out.extend_from_slice(&tree.node_inline_words(id).expect("level 3 分裂节点有 inline"));
       } else {
         for &c in view.children {
@@ -818,12 +825,13 @@ impl BrickMapBuilder {
   fn free_subtree(buf: &[u32], slot: &mut ChunkSlot, off: u32, level: u8) {
     let at = slot.base + off as usize;
     let mask = read_mask(buf, at);
+    let mono = level == 3 && (buf[at + 2] & 0xFFFF) == gate_voxel::MONO_LEAF_TAG;
     if mask != 0 && level < 3 {
       for i in 0..mask.count_ones() as usize {
         Self::free_subtree(buf, slot, buf[at + NODE_FIXED_WORDS + i], level + 1);
       }
     }
-    slot.free.free(off as usize, wire_words_of(1, level, mask));
+    slot.free.free(off as usize, wire_words_of(1, level, mask, mono));
   }
 
   fn alloc_node(&mut self, coord: ChunkCoord, slot: &mut ChunkSlot, words: usize) -> u32 {

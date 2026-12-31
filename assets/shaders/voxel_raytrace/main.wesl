@@ -1,5 +1,5 @@
-import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, refl_ray, refl_spec_hit, out_base_tex, BASE_FLAG_IMPLICIT_NORMAL, BASE_FLAG_SHADOW, BASE_FLAG_SOFT_SHADOW, BASE_FLAG_VOL_TINT, BEAM_BACKOFF, BEAM_DIV, beam_depth, cloud_tex_scene, dda_hit, dda_vis, dda_nrm, dda_shadow_tex, dlss_depth_tex, dlss_mvec_tex, gi_merge_req, glass_req, glass_meta, eye_adapt, eye_adapt_ro, fog_tex, gi_stats, gi_u, irc, irc_dirty, light_samp, light_u, lod_diag, out_base, out_tex, out_tex_src, post_dst, post_final, post_samp, post_src0, post_src1, post_u, view_u, water_u};
-import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, dither3, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, hash_u32, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
+import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, refl_ray, refl_spec_hit, out_base_tex, BASE_FLAG_IMPLICIT_NORMAL, BASE_FLAG_SHADOW, BASE_FLAG_SOFT_SHADOW, BASE_FLAG_VOL_TINT, BEAM_BACKOFF, BEAM_DIV, beam_depth, cloud_tex_scene, dda_hit, dda_vis, dda_nrm, dda_shadow_tex, dlss_depth_tex, dlss_mvec_tex, gi_merge_req, glass_req, glass_meta, eye_adapt, eye_adapt_ro, fog_tex, gi_stats, gi_u, irc, irc_dirty, light_samp, light_u, lod_diag, out_base, out_tex, out_tex_src, post_deco, post_dst, post_final, post_samp, post_src0, post_src1, post_u, sun_pending, sun_pending_count, view_u, water_u};
+import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, hash_u32, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
 import package::gi::common::{gi_ambient_fallback, gi_div, gi_emit_gain, gi_enabled, gi_jitter, gi_key0, gi_key1, gi_key_ok, gi_mix, gi_pose_salt, gi_rand2, gi_record_pixel, gi_sample_base, gi_sample_boost, gi_unkey_voxel};
 import package::gi::consts::{GI_LUMA, GI_NEE_STATIC, GI_PI, GI_SAMPLE_CLAMP, GI_SKY_AMBIENT, GI_SPP_MAX, GI_STAT_RAYS, GI_STAT_RES_SPATIAL, GI_STAT_RES_TEMPORAL, IRC_WORDS, SHADOW_SURFACE_EPS, SUN_DIV};
 import package::gi::irc::{IrcAddr, IrcHit, irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
@@ -1396,8 +1396,7 @@ fn rt_visible(@builtin(global_invocation_id) gid: vec3<u32>,
     gi_key1(first.voxel, first.face_id, first.obj_id),
     vis_pack(true, first.pal)));
 }
-@compute @workgroup_size(8, 8, 1)
-fn sun_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn sun_gather_pixel(gid: vec3<u32>) {
   if (light_u.g.count == 0u) { return; }
   if ((light_u.g.base_flags & (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW))
       != (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW)) { return; }
@@ -1432,6 +1431,28 @@ fn sun_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nf = voxel_face_index(g, n, h.obj_id);
   let p = voxel_center_world(g, h.voxel);
   sun_gather_cell(g, sun_addr(g, u32(h.obj_id + 1), h.voxel, p), nf, n, h.voxel, h.obj_id);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn sun_gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  if (light_u.g.count == 0u) { return; }
+  if ((light_u.g.base_flags & (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW))
+      != (BASE_FLAG_SHADOW | BASE_FLAG_IMPLICIT_NORMAL | BASE_FLAG_SOFT_SHADOW)) { return; }
+  sun_gather_pixel(gid);
+  let count = min(atomicLoad(&sun_pending_count[0]), arrayLength(&sun_pending));
+  let w = nwg.x * 8u;
+  let h = nwg.y * 8u;
+  let stride = w * h * nwg.z * 8u;
+  var k = (gid.z * h + gid.y) * w + gid.x;
+  for (; k < count; k = k + stride) {
+    let p = sun_pending[k];
+    let obj_id = p.root.w;
+    let g = make_grid(u32(obj_id + 1));
+    let n = p.normal.xyz;
+    let nf = voxel_face_index(g, n, obj_id);
+    let pc = voxel_center_world(g, p.root.xyz);
+    sun_gather_cell(g, sun_addr(g, u32(obj_id + 1), p.root.xyz, pc), nf, n, p.root.xyz, obj_id);
+  }
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2104,8 +2125,10 @@ fn post_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
   var c = textureSampleLevel(post_src0, post_samp, uv, 0.0).rgb;
   let bloom = textureSampleLevel(post_src1, post_samp, uv, 0.0).rgb;
   c = c + bloom * post_u.bloom;
+  let d = textureLoad(post_deco, coord, 0);
+  c = c * (1.0 - d.a) + d.rgb;
   c = tonemap_color(c, post_u.mode);
-  c = linear_to_srgb(c) + dither3(coord);
+  c = linear_to_srgb(c);
   textureStore(post_final, coord, vec4<f32>(c, 1.0));
 }
 

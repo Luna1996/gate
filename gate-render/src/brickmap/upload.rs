@@ -485,6 +485,7 @@ struct ExtractParams<'w, 's> {
   resid: ResMut<'w, ResidencyState>,
   diag: Local<'s, (f64, u32)>,
   split: Local<'s, Option<crate::profiler::SplitDiag>>,
+  deco_cache: Local<'s, crate::deco::DecoCache>,
 }
 
 fn extract(
@@ -494,7 +495,8 @@ fn extract(
   device: Option<Res<RenderDevice>>,
   p: ExtractParams,
 ) {
-  let ExtractParams { mut commands, mut mirror, mut resid, mut diag, mut split } = p;
+  let ExtractParams { mut commands, mut mirror, mut resid, mut diag, mut split, mut deco_cache } =
+    p;
   let _t = crate::profiler::SysTimer::new("EXTRACT 快照", &mut diag);
   let sd = split.get_or_insert_with(|| {
     crate::profiler::SplitDiag::new(&[
@@ -708,6 +710,11 @@ fn extract(
     comp_chunks,
     obj_pose_rev,
   });
+  if crate::deco::enabled()
+    && let Some(snapshot) = crate::deco::refresh_cache(&scene.volumes, &mut deco_cache)
+  {
+    commands.insert_resource(snapshot);
+  }
   sd.mark(6);
   sd.frame_end("EXTRACT");
 }
@@ -1640,7 +1647,7 @@ fn plan_residency(
   sd.mark(3);
   for c in top {
     let Some(tree) = grid.chunk(c) else { continue };
-    if tree.is_empty() {
+    if !tree.has_voxel_content() {
       continue;
     }
     let cur_level = state.residency.resident_level(c);
@@ -1663,7 +1670,7 @@ fn plan_residency(
       continue;
     }
     let Some(tree) = grid.chunk(c) else { continue };
-    if tree.is_empty() {
+    if !tree.has_voxel_content() {
       continue;
     }
     let center = (c.0.as_vec3() + glam::Vec3::splat(0.5)) * gate_voxel::CHUNK_SIZE as f32;
