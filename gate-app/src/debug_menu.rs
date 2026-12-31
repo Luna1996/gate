@@ -217,7 +217,7 @@ fn apply_dlss_availability(world: &World, mut model: MenuFile) -> MenuFile {
       && world
         .get_resource::<gate_render::dlss::DlssProbe>()
         .is_some_and(|p| p.0.lock().expect("DLSS 探测锁").ray_reconstruction_supported);
-    set_rr_availability(&mut model, rr_supported);
+    set_rr_availability(&mut model, rr_supported && dlss_on);
     model
   }
 }
@@ -406,18 +406,24 @@ fn register_callbacks(world: &mut World) {
         }
         ("video/dlss", MenuAction::Select(i)) => {
           dlss.mode = gate_render::DlssMode::CHOICES[(*i).min(5)];
+          let dlss_on = dlss.mode != gate_render::DlssMode::Off;
+          if !dlss_on {
+            dlss.rr = false;
+          }
           #[cfg(feature = "dlss")]
           info!("DLSS → {:?}（内部 {:?}）", dlss.mode, dlss.mode.ratio());
           #[cfg(not(feature = "dlss"))]
           info!("DLSS ! 构建缺 --features dlss，档位不生效");
           if let Ok(mut menu) = menu.single_mut() {
-            set_video_exclusivity(&mut menu.model, dlss.mode != gate_render::DlssMode::Off);
+            set_video_exclusivity(&mut menu.model, dlss_on);
+            set_rr_availability(&mut menu.model, dlss_on && dlss.rr_supported);
             menu.request_rebuild();
           }
         }
         ("video/rr", MenuAction::Toggle(on)) => {
-          dlss.rr = *on;
-          info!("DLSS RR → {}", if *on { "on" } else { "off" });
+          let on = *on && dlss.mode != gate_render::DlssMode::Off;
+          dlss.rr = on;
+          info!("DLSS RR → {}", if on { "on" } else { "off" });
         }
         ("render/ray/quality", MenuAction::Select(i)) => {
           let q = (*i).min(2) as u32;

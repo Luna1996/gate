@@ -471,6 +471,7 @@ struct PrepareGiParams<'w, 's> {
   lighting: Option<bevy::ecs::system::Res<'w, crate::lighting::LightingTheme>>,
   dirty: Option<bevy::ecs::system::Res<'w, crate::brickmap::upload::BrickMapDirty>>,
   scale: Option<bevy::ecs::system::Res<'w, crate::brickmap::dda::RenderScale>>,
+  dlss: Option<bevy::ecs::system::Res<'w, crate::brickmap::dda::DlssFrame>>,
   gpu: bevy::ecs::system::ResMut<'w, GiGpu>,
 }
 
@@ -486,6 +487,7 @@ fn prepare_gi(p: PrepareGiParams) {
     lighting,
     dirty,
     scale,
+    dlss,
     mut gpu,
   } = p;
   gpu.frame = gpu.frame.wrapping_add(1);
@@ -548,11 +550,12 @@ fn prepare_gi(p: PrepareGiParams) {
   let cap = if global_light_change { GiSettings::HIST_CAP_RESET } else { GiSettings::HIST_CAP };
   gpu.hist_cap = cap;
 
+  let rr = dlss.as_deref().is_some_and(|frame| frame.rr);
   *gpu.uniform.get_mut() = GiUniform {
     params: Vec4::new(
       settings.gain(),
       if settings.enabled { settings.cell_px() } else { 0.0 },
-      1.0,
+      if rr { 1.0 } else { 0.0 },
       cap,
     ),
     misc: Vec4::new(

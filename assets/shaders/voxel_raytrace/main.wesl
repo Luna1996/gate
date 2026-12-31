@@ -1260,11 +1260,13 @@ fn split_ray(gid: vec3<u32>, size: vec2<u32>) -> vec3<f32> {
 fn dlss_store_inputs_at(coord: vec2<i32>, hit_b: bool, point: vec3<f32>, dir: vec3<f32>) {
   let out_size = view_u.dlss.zw;
   if (out_size.x < 1.0) { return; }
+  let rr = gi_u.params.z > 0.5;
   var p = view_u.cam_pos_voxel.xyz + dir * 100000.0;
-  var z = 1e+30;
+  var z = select(1.0, 1e+30, rr);
   if (hit_b) {
     p = point;
-    z = (view_u.view_proj * vec4<f32>(p, 1.0)).w;
+    let c0 = view_u.view_proj * vec4<f32>(p, 1.0);
+    z = select(clamp(c0.z / c0.w, 0.0, 1.0), c0.w, rr);
   }
   let c = view_u.view_proj * vec4<f32>(p, 1.0);
   let pv = gi_u.prev_view_proj * vec4<f32>(p, 1.0);
@@ -1340,8 +1342,8 @@ fn dda_visible(@builtin(global_invocation_id) gid: vec3<u32>,
 fn gbuf_store(coord: vec2<i32>, albedo: vec3<f32>, n: vec3<f32>, rough: f32) {
   textureStore(gbuf_albedo, coord, vec4<f32>(albedo, 1.0));
   textureStore(gbuf_spec, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-  textureStore(gbuf_nrm, coord, vec4<f32>(n * 0.5 + vec3<f32>(0.5), rough));
-  textureStore(gbuf_spec_hit, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+  textureStore(gbuf_nrm, coord, vec4<f32>(n, rough));
+  textureStore(gbuf_spec_hit, coord, vec4<f32>(65504.0, 0.0, 0.0, 0.0));
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -1663,7 +1665,7 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dir_voxel = normalize(diff_world);
   if (raw.x == VIS_CAM) {
     dlss_store_inputs(coord, world_miss(), dir_voxel);
-    gbuf_store(coord, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0);
+    gbuf_store(coord, vec3<f32>(0.5), vec3<f32>(0.0, 0.0, 1.0), 0.0);
     let sky_col = palette_rgb_linear(make_grid(0u).palette_base, vis_pal(raw));
     write_output(coord, sky_col);
     gbuf_state(coord, exposed_color(sky_col), vec4<f32>(0.0));
@@ -1678,7 +1680,7 @@ fn dda_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   if (first.hit
       && (palette_flags(first.palette_base, pal) & FLAGS_TRANSMISSIVE) != 0u) {
-    gbuf_store(coord, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0);
+    gbuf_store(coord, vec3<f32>(0.5), vec3<f32>(0.0, 0.0, 1.0), 0.0);
     gbuf_state(coord, vec3<f32>(0.0), vec4<f32>(0.0));
     return;
   }

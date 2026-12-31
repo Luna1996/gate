@@ -7,7 +7,6 @@ use bevy::render::{
   },
   renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue},
 };
-use glam::Mat4;
 
 use crate::brickmap::dda::{
   AuxTexCache, DdaColorView, DdaViewUniform, DlssBlitSource, DlssCameraRows, DlssFrame, DlssMode,
@@ -22,9 +21,13 @@ fn ngx_project_id() -> uuid::Uuid {
 pub struct DlssProbe(pub std::sync::Arc<std::sync::Mutex<dlss_wgpu::FeatureSupport>>);
 
 fn sync_dlss_supported(mut settings: ResMut<DlssSettings>, probe: Res<DlssProbe>) {
-  let supported = probe.0.lock().expect("DLSS 探测锁").super_resolution_supported;
+  let probe = probe.0.lock().expect("DLSS 探测锁");
+  let supported = probe.super_resolution_supported;
   if settings.supported != supported {
     settings.supported = supported;
+  }
+  if settings.rr_supported != probe.ray_reconstruction_supported {
+    settings.rr_supported = probe.ray_reconstruction_supported;
   }
 }
 
@@ -68,7 +71,9 @@ impl Plugin for DlssInitPlugin {
       });
     }
     app.insert_resource(settings);
-    app.add_systems(bevy::app::Update, sync_dlss_supported);
+    app
+      .add_systems(bevy::app::Startup, sync_dlss_supported)
+      .add_systems(bevy::app::Update, sync_dlss_supported);
     app.insert_resource(probe);
   }
 }
@@ -100,7 +105,6 @@ pub struct DlssGpu {
   sdk: Option<std::sync::Arc<std::sync::Mutex<dlss_wgpu::DlssSdk>>>,
   ctx: Option<SrCtx>,
   reset: bool,
-  prev_vp: Option<Mat4>,
 }
 
 fn perf_quality(mode: DlssMode) -> dlss_wgpu::DlssPerfQualityMode {
@@ -153,7 +157,6 @@ fn sync_dlss_ctx(
   mut gpu: ResMut<DlssGpu>,
   device: Res<RenderDevice>,
   queue: Res<RenderQueue>,
-  probe: Option<Res<DlssProbe>>,
 ) {
   let want = frame.active && frame.out_size.x > 0 && frame.out_size.y > 0 && gpu.sdk.is_some();
   if !want {
@@ -163,10 +166,7 @@ fn sync_dlss_ctx(
     }
     return;
   }
-  let use_rr = (settings.rr || std::env::var_os("GATE_RR").is_some())
-    && probe
-      .as_ref()
-      .is_some_and(|p| p.0.lock().expect("DLSS 探测锁").ray_reconstruction_supported);
+  let use_rr = frame.rr;
   if gpu
     .ctx
     .as_ref()
@@ -230,7 +230,6 @@ fn sync_dlss_ctx(
         out_view: view.clone(),
       });
       gpu.reset = true;
-      gpu.prev_vp = None;
       commands.insert_resource(DlssBlitSource(Some(view)));
     }
     Err(e) => {
@@ -269,21 +268,11 @@ fn dispatch_dlss_eval(mut ctx: RenderContext, mut gpu: ResMut<DlssGpu>, inputs: 
     gpu.ctx = Some(sr);
     return;
   };
-  let mut reset = gpu.reset;
-  if let Some(prev) = gpu.prev_vp
-    && view
-      .view_proj
-      .to_cols_array()
-      .iter()
-      .zip(prev.to_cols_array())
-      .any(|(a, b)| (a - b).abs() > 0.5)
-  {
-    reset = true;
-  }
-  gpu.prev_vp = Some(view.view_proj);
+  let reset = gpu.reset;
   let mv_scale =
     [-(scale.size.x as f32 / sr.out_size.x as f32), -(scale.size.y as f32 / sr.out_size.y as f32)];
   gpu.reset = false;
+  let jitter_offset = [-view.dlss.x, -view.dlss.y];
   let result = match &mut sr.up {
     Upscaler::Sr(dlss) => {
       let params = dlss_wgpu::super_resolution::DlssSuperResolutionRenderParameters {
@@ -294,7 +283,7 @@ fn dispatch_dlss_eval(mut ctx: RenderContext, mut gpu: ResMut<DlssGpu>, inputs: 
         bias: None,
         dlss_output: &sr.out_view,
         reset,
-        jitter_offset: [-view.dlss.x, -view.dlss.y],
+        jitter_offset,
         partial_texture_size: Some([scale.size.x, scale.size.y]),
         motion_vector_scale: Some(mv_scale),
       };
@@ -342,7 +331,7 @@ fn dispatch_dlss_eval(mut ctx: RenderContext, mut gpu: ResMut<DlssGpu>, inputs: 
         dlss_output_alpha: None,
         dlss_output: &sr.out_view,
         reset,
-        jitter_offset: [-view.dlss.x, -view.dlss.y],
+        jitter_offset,
         partial_texture_size: Some([scale.size.x, scale.size.y]),
         motion_vector_scale: Some(mv_scale),
       };

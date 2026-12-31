@@ -31,6 +31,7 @@ pub struct DlssFrame {
   pub active: bool,
   pub out_size: UVec2,
   pub frame: u32,
+  pub rr: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct DlssSettings {
   pub mode: DlssMode,
   pub supported: bool,
   pub rr: bool,
+  pub rr_supported: bool,
 }
 
 #[derive(Resource, Default)]
@@ -75,6 +77,8 @@ pub struct DdaColorView(pub Option<std::sync::Arc<TextureView>>);
 
 fn advance_dlss_frame(mut frame: ResMut<DlssFrame>, settings: Res<DlssSettings>) {
   frame.active = settings.mode != DlssMode::Off;
+  frame.rr =
+    frame.active && (settings.rr || std::env::var_os("GATE_RR").is_some()) && settings.rr_supported;
   frame.frame = frame.frame.wrapping_add(1);
 }
 
