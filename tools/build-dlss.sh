@@ -68,7 +68,7 @@ else
     printf 'call "%s" -vcvars_ver=%s >nul || exit /b 1\r\n' "$(cygpath -w "$vcvars")" "$toolset"
     printf 'cargo build --profile %s -p gate-app --features dlss --target %s\r\n' "$profile" "$target_dir"
   } >"$bat"
-  cmd /c 'target\build-msvc.bat'
+  cmd //c 'target\build-msvc.bat'
   rm -f "$bat"
 
   # NGX 运行时 DLL 与 exe 同目录（缺失时 NGX 探测失败、自动回退普通 blit）
