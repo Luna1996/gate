@@ -82,8 +82,12 @@ fn gi_div() -> u32 {
 
 fn gi_jitter(frame: u32, d: u32) -> vec2<u32> {
   if (d <= 1u) { return vec2<u32>(0u); }
+  let f = frame % (d * d);
+  if ((d & (d - 1u)) != 0u) {
+    return vec2<u32>(f % d, f / d);
+  }
   let bits = 2u * firstTrailingBit(d);
-  let i = reverseBits(frame % (d * d)) >> (32u - bits);
+  let i = reverseBits(f) >> (32u - bits);
   var j = vec2<u32>(0u);
   for (var b = 0u; b < 4u; b = b + 1u) {
     j.x = j.x | (((i >> (2u * b)) & 1u) << b);

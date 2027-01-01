@@ -466,6 +466,7 @@ pub(crate) struct AuxTexCache {
   gbuf_spec_hit: Option<Texture>,
   pub(crate) gbuf_spec_hit_view: Option<TextureView>,
   perf_size: UVec2,
+  gbuf_full: bool,
   perf_bg0: Option<BindGroup>,
   perf_rt_bg0: Option<BindGroup>,
   water_buf: Option<UniformBuffer<WaterUniform>>,
@@ -1478,6 +1479,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     .as_ref()
     .filter(|f| f.active && f.out_size.x > 0 && f.out_size.y > 0)
     .map_or(scale.size, |f| f.out_size);
+  let dlss_active = dlss_frame.as_ref().is_some_and(|f| f.active);
   deco.ensure_pipeline(&render_device, wgpu::TextureFormat::Rgba16Float);
   deco.ensure_target(&render_device, deco_size.x, deco_size.y);
 
@@ -1547,7 +1549,7 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     beam_cache.out_base = Some(tex);
     beam_cache.out_base_size = scale.size;
 
-    let refl_cap = refl_px * 4;
+    let refl_cap = (refl_px * 2).min(8_388_608);
     let make_buf = |label: &str, bytes: u64| {
       render_device.create_buffer(&BufferDescriptor {
         label: Some(label),
@@ -1631,11 +1633,14 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     post_buf.write_buffer(&render_device, &queue);
   }
 
-  if beam_cache.perf_vis.is_none() || beam_cache.perf_size != scale.size {
-    let make = |label: &str, format: TextureFormat| {
+  if beam_cache.perf_vis.is_none()
+    || beam_cache.perf_size != scale.size
+    || beam_cache.gbuf_full != dlss_active
+  {
+    let make_sized = |label: &str, format: TextureFormat, size: UVec2| {
       render_device.create_texture(&TextureDescriptor {
         label: Some(label),
-        size: Extent3d { width: scale.size.x, height: scale.size.y, depth_or_array_layers: 1 },
+        size: Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
@@ -1644,6 +1649,9 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
         view_formats: &[],
       })
     };
+    let make = |label: &str, format: TextureFormat| make_sized(label, format, scale.size);
+    let gbuf_size = if dlss_active { scale.size } else { UVec2::ONE };
+    let make_gbuf = |label: &str, format: TextureFormat| make_sized(label, format, gbuf_size);
     let vis = make("gate_dda_vis", TextureFormat::Rgba32Uint);
     beam_cache.perf_vis_view = Some(vis.create_view(&TextureViewDescriptor::default()));
     beam_cache.perf_vis = Some(vis);
@@ -1653,31 +1661,32 @@ pub(crate) fn prepare_dda_bind_groups(p: PrepareDdaBindGroupsParams) {
     let shadow = make("gate_dda_shadow", TextureFormat::Rgba16Float);
     beam_cache.perf_shadow_view = Some(shadow.create_view(&TextureViewDescriptor::default()));
     beam_cache.perf_shadow = Some(shadow);
-    let mvec = make("gate_dlss_mvec", TextureFormat::Rg16Float);
+    let mvec = make_gbuf("gate_dlss_mvec", TextureFormat::Rg16Float);
     beam_cache.dlss_mvec_view = Some(mvec.create_view(&TextureViewDescriptor::default()));
     beam_cache.dlss_mvec = Some(mvec);
-    let depth = make("gate_dlss_depth", TextureFormat::R32Float);
+    let depth = make_gbuf("gate_dlss_depth", TextureFormat::R32Float);
     beam_cache.dlss_depth_view = Some(depth.create_view(&TextureViewDescriptor::default()));
     beam_cache.dlss_depth = Some(depth);
-    let albedo = make("gate_gbuf_albedo", TextureFormat::Rgba8Unorm);
+    let albedo = make_gbuf("gate_gbuf_albedo", TextureFormat::Rgba8Unorm);
     beam_cache.gbuf_albedo_view = Some(albedo.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_albedo = Some(albedo);
-    let spec = make("gate_gbuf_spec", TextureFormat::Rgba8Unorm);
+    let spec = make_gbuf("gate_gbuf_spec", TextureFormat::Rgba8Unorm);
     beam_cache.gbuf_spec_view = Some(spec.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_spec = Some(spec);
-    let gnrm = make("gate_gbuf_nrm", TextureFormat::Rgba16Float);
+    let gnrm = make_gbuf("gate_gbuf_nrm", TextureFormat::Rgba16Float);
     beam_cache.gbuf_nrm_view = Some(gnrm.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_nrm = Some(gnrm);
-    let gpre = make("gate_gbuf_pre", TextureFormat::Rgba16Float);
+    let gpre = make_gbuf("gate_gbuf_pre", TextureFormat::Rgba16Float);
     beam_cache.gbuf_pre_view = Some(gpre.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_pre = Some(gpre);
-    let gover = make("gate_gbuf_over", TextureFormat::Rgba16Float);
+    let gover = make_gbuf("gate_gbuf_over", TextureFormat::Rgba16Float);
     beam_cache.gbuf_overlay_view = Some(gover.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_overlay = Some(gover);
-    let gsh = make("gate_gbuf_spec_hit", TextureFormat::R32Float);
+    let gsh = make_gbuf("gate_gbuf_spec_hit", TextureFormat::R32Float);
     beam_cache.gbuf_spec_hit_view = Some(gsh.create_view(&TextureViewDescriptor::default()));
     beam_cache.gbuf_spec_hit = Some(gsh);
     beam_cache.perf_size = scale.size;
+    beam_cache.gbuf_full = dlss_active;
   }
 
   const EYE_WORDS: u64 = 80;
@@ -2656,7 +2665,6 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
   let refl_write_bg = aux.as_ref().and_then(|a| a.refl_write_bg.as_ref());
   let refl_read_bg = aux.as_ref().and_then(|a| a.refl_read_bg.as_ref());
   let refl_compose_bg0 = aux.as_ref().and_then(|a| a.refl_compose_bg0.as_ref());
-  let refl_cap = aux.as_ref().map(|a| a.refl_cap).unwrap_or(0);
   let glass_ok = match aux.as_ref().and_then(|a| a.glass_meta.as_ref()) {
     Some(meta) => {
       ctx.command_encoder().clear_buffer(meta, 0, None);
@@ -2858,7 +2866,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
         pass.dispatch_workgroups(gx, gy, 1);
       },
     );
-    let glass_groups = (scale.size.x * scale.size.y).div_ceil(64);
+    let glass_groups = ((scale.size.x * scale.size.y) / 1024).clamp(2048, 8192);
     crate::profiler::gpu_compute_pass(
       &mut profiler,
       ctx.command_encoder(),
@@ -3037,7 +3045,7 @@ pub(crate) fn dispatch_dda(p: DispatchDdaParams) {
     && let (Some(rr), Some(cb0)) = (refl_read_bg, refl_compose_bg0)
     && let Some(pipe) = pipelines.refl_pipeline.get(&pipeline_cache)
   {
-    let groups = ((refl_cap as u32).div_ceil(64)).clamp(1, 1024);
+    let groups = ((scale.size.x * scale.size.y) / 1024).clamp(1024, 4096);
     crate::profiler::gpu_compute_pass(
       &mut profiler,
       ctx.command_encoder(),

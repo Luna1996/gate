@@ -448,6 +448,27 @@ fn irc_lookup(a: IrcAddr, face: u32) -> IrcHit {
   return out;
 }
 
+fn irc_maturity(a: IrcAddr, face: u32) -> vec2<f32> {
+  var n = 0.0;
+  var conf = 0.0;
+  let frame = gi_u.seq.x;
+  for (var i = 0u; i < IRC_FALLBACK_LEVELS; i = i + 1u) {
+    let s = irc_find(irc_cell_key(irc_cell_of(a.v, a.level + i, face, a.obj)));
+    if (s == IRC_NONE) { continue; }
+    let b = s * IRC_WORDS;
+    if (atomicLoad(&irc[b + IRC_W_STAMP]) != frame) {
+      atomicStore(&irc[b + IRC_W_STAMP], frame);
+    }
+    let meta_w = atomicLoad(&irc[b + IRC_W_META]);
+    if (i == 0u) {
+      n = bitcast<f32>(atomicLoad(&irc[b + IRC_W_N]));
+    }
+    conf = f32(meta_w & 0xFFu) * (1.0 / 255.0);
+    if (conf > 0.0) { break; }
+  }
+  return vec2<f32>(n, conf);
+}
+
 fn irc_accumulate(a: IrcAddr, n_in: vec3<f32>, e: vec3<f32>, has_e: bool, rnd: vec2<f32>) {
   let n = select(n_in, vec3<f32>(0.0, 1.0, 0.0), dot(n_in, n_in) < 1e-6);
   let w = n * n;

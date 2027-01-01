@@ -2,11 +2,11 @@ import package::bindings::{refl_cfg, refl_meta, refl_req, refl_sum, refl_first, 
 import package::common::{FLAGS_FLUID, FLAGS_TRANSMISSIVE, MaterialParams, SurfaceLight, brdf_reflected, dielectric_f0, emissive_radiance, f0_of, face_of_normal, face_view_dir, fetch_material, fresnel_schlick, hash_u32, linear_to_srgb, material_ior, palette_flags, palette_rgb_linear, sky_rgb, srgb_to_linear};
 import package::gi::common::{gi_ambient_fallback, gi_div, gi_emit_gain, gi_enabled, gi_jitter, gi_key0, gi_key1, gi_key_ok, gi_mix, gi_pose_salt, gi_rand2, gi_record_pixel, gi_sample_base, gi_sample_boost, gi_unkey_voxel};
 import package::gi::consts::{GI_LUMA, GI_NEE_STATIC, GI_PI, GI_SAMPLE_CLAMP, GI_SKY_AMBIENT, GI_SPP_MAX, GI_STAT_RAYS, GI_STAT_RES_SPATIAL, GI_STAT_RES_TEMPORAL, IRC_WORDS, SHADOW_SURFACE_EPS, SUN_DIV};
-import package::gi::irc::{IrcAddr, IrcHit, irc_accumulate, irc_addr, irc_display, irc_lookup, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
+import package::gi::irc::{IrcAddr, irc_accumulate, irc_addr, irc_display, irc_lookup, irc_maturity, irc_resolve_slot, irc_slot_count, irc_sun_lookup, irc_sweep_slot, sun_addr};
 import package::gi::light::{lt_hit_weight, lt_nee, lt_pick, lt_register, lt_sweep_slot};
 import package::gi::ray::{gi_accumulate, gi_leaf_indirect, gi_origin, gi_surface};
 import package::gi::sun::{sun_gather_cell};
-import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin, res_direct, res_finish, res_load_cur, res_load_prev, res_load_tmp, res_none, res_store_cur, res_store_next, res_store_tmp, RES_SPATIAL_TAPS};
+import package::gi::restir::{Res, res_add_nb, res_add_pick, res_adopt, res_begin, res_clear_next, res_direct, res_finish, res_load_cur, res_load_prev, res_load_tmp, res_none, res_store_cur, res_store_next, res_store_tmp, RES_SPATIAL_TAPS};
 import package::brickmap::{Grid, sample_brickmap};
 import package::trace::{LOD_DIAG, diag_sampled, grid_is_far, make_grid, medium_of};
 import package::volumetric::{cloud_reflect, cloud_render, cloud_sun_shadow, godray_pass_blur_a, godray_pass_blur_b, godray_pass_mask, godray_sample_bilinear, sky_ambient, sky_base, sky_diffuse, sky_primary, sky_scatter};
@@ -296,6 +296,7 @@ fn write_output(coord: vec2<i32>, col: vec3<f32>) {
 }
 
 fn gbuf_state(coord: vec2<i32>, pre: vec3<f32>, over: vec4<f32>) {
+  if (view_u.dlss.z < 1.0) { return; }
   textureStore(gbuf_pre, coord, vec4<f32>(pre, 1.0));
   textureStore(gbuf_over, coord, over);
 }
@@ -477,6 +478,7 @@ fn refl_env_chain(p_voxel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rseed: u32, m:
     chain_org = h_start;
     chain_dir = h_dir;
     chain_w = chain_w * fresnel_schlick(hf0, max(dot(hv, hn), 0.0)) * h_fade;
+    if (dot(chain_w, GI_LUMA) < 0.004) { break; }
   }
   return refl_env;
 }
@@ -1131,9 +1133,11 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
       rad = rs.rad;
       rt = rs.t;
     }
-    let sz = textureDimensions(refl_spec_hit);
-    let c = vec2<i32>(i32(px % sz.x), i32(px / sz.x));
-    textureStore(refl_spec_hit, c, vec4<f32>(rt, 0.0, 0.0, 0.0));
+    if (view_u.dlss.z > 0.5) {
+      let sz = textureDimensions(refl_spec_hit);
+      let c = vec2<i32>(i32(px % sz.x), i32(px / sz.x));
+      textureStore(refl_spec_hit, c, vec4<f32>(rt, 0.0, 0.0, 0.0));
+    }
     } else {
       let k0 = a.x;
       let k1 = a.y;
@@ -1151,7 +1155,7 @@ fn dda_refl(@builtin(global_invocation_id) gid: vec3<u32>,
       var ft: f32 = 0.0;
       rad = refl_env_chain(p_voxel, hn, hv, rseed, hm,
                            REFL_FAR_T, surface_offset(gg, hn, SHADOW_SURFACE_EPS), merge_gi, &ft);
-      if (aux.z == 2u) {
+      if (aux.z == 2u && view_u.dlss.z > 0.5) {
         let szp = textureDimensions(refl_spec_hit);
         textureStore(refl_spec_hit, vec2<i32>(i32(px % szp.x), i32(px / szp.x)),
                      vec4<f32>(ft, 0.0, 0.0, 0.0));
@@ -1340,6 +1344,7 @@ fn dda_visible(@builtin(global_invocation_id) gid: vec3<u32>,
 @group(0) @binding(46) var gbuf_spec_hit: texture_storage_2d<r32float, write>;
 
 fn gbuf_store(coord: vec2<i32>, albedo: vec3<f32>, n: vec3<f32>, rough: f32) {
+  if (view_u.dlss.z < 1.0) { return; }
   textureStore(gbuf_albedo, coord, vec4<f32>(albedo, 1.0));
   textureStore(gbuf_spec, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
   textureStore(gbuf_nrm, coord, vec4<f32>(n, rough));
@@ -1782,8 +1787,8 @@ fn gi_light_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
 const GI_SKIP_N: f32 = 64.0;
 const GI_SKIP_PERIOD: u32 = 16u;
 
-fn gi_cell_skip(a: IrcAddr, face: u32, h: IrcHit) -> bool {
-  if (h.n < GI_SKIP_N || gi_u.flags.z > 0.5) { return false; }
+fn gi_cell_skip(a: IrcAddr, face: u32, n: f32) -> bool {
+  if (n < GI_SKIP_N || gi_u.flags.z > 0.5) { return false; }
   let salt = (bitcast<u32>(a.v.x) * 0x9E3779B1u) ^ (bitcast<u32>(a.v.z) * 0x85EBCA77u)
              ^ (a.level * 0x27D4EB2Fu) ^ (face * 0x165667B1u) ^ (a.obj * 0xC2B2AE3Du);
   return ((gi_u.seq.x + salt) & (GI_SKIP_PERIOD - 1u)) != 0u;
@@ -1798,7 +1803,7 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   let coord = vec2<i32>(i32(gid.x), i32(gid.y));
   let raw = textureLoad(dda_hit, coord);
   if ((raw.w & 1u) == 0u || ((raw.w >> 24u) != (gi_u.seq.x & 0xFFu))) {
-    res_store_next(idx, res_none());
+    res_clear_next(idx);
     return;
   }
   let px = gi_record_pixel(vec2<u32>(gid.x, gid.y));
@@ -1813,25 +1818,28 @@ fn gi_restir_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
   let seed = gi_mix(u32(px.x) * 0x9E3779B1u
                     + gi_mix(u32(px.y) * 0x85EBCA77u + gi_u.seq.x * 0x27D4EB2Fu));
   var h = dda_hit_unpack(raw, view_u.cam_pos_voxel.xyz, dir);
-  if (!h.hit) { res_store_next(idx, res_none()); return; }
+  if (!h.hit) { res_clear_next(idx); return; }
   if ((palette_flags(h.palette_base, h.pal) & FLAGS_TRANSMISSIVE) != 0u) {
     let hm = fetch_material(h.palette_base, h.pal, h.point,
                             face_normal_world(make_grid(u32(h.obj_id) + 1u), h.face_id),
                             h.voxel_per_meter, PBR_DEBUG_ASSET);
-    if (hm.roughness < 0.1) { res_store_next(idx, res_none()); return; }
+    if (hm.roughness < 0.1) { res_clear_next(idx); return; }
     var tint = vec3<f32>(1.0);
     let bh = world_trace_medium_scene(view_u.cam_pos_voxel.xyz, dir,
                                       length(fw - nw), false, false, &tint);
-    if (!bh.hit) { res_store_next(idx, res_none()); return; }
+    if (!bh.hit) { res_clear_next(idx); return; }
     h = bh;
   }
   let g = make_grid(u32(h.obj_id) + 1u);
   let n = voxel_normal_fast(g, h.voxel, h.face_id, h.n);
-  let s = gi_surface(h, g, n, h.face_id);
-  if (gi_cell_skip(s.addr, s.face, irc_lookup(s.addr, s.face))) {
-    res_store_next(idx, res_none());
+  let nf = select(h.face_id, face_of_normal(n), h.obj_id < 0);
+  let sp = voxel_center_world(g, h.voxel);
+  let addr = irc_addr(g, u32(h.obj_id) + 1u, h.voxel, sp);
+  if (gi_cell_skip(addr, nf, irc_maturity(addr, nf).x)) {
+    res_clear_next(idx);
     return;
   }
+  let s = gi_surface(h, g, n, h.face_id);
   var r = res_begin(s.p, s.n, gi_key0(h.voxel, h.obj_id),
                     gi_key1(h.voxel, h.face_id, h.obj_id), gi_u.seq.z);
   let clip = gi_u.prev_view_proj * vec4<f32>(h.point, 1.0);
@@ -1926,10 +1934,13 @@ fn gi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let g = make_grid(u32(h.obj_id) + 1u);
   let n = voxel_normal_fast(g, h.voxel, h.face_id, h.n);
+  let nf = select(h.face_id, face_of_normal(n), h.obj_id < 0);
+  let sp = voxel_center_world(g, h.voxel);
+  let addr = irc_addr(g, u32(h.obj_id) + 1u, h.voxel, sp);
+  let maturity = irc_maturity(addr, nf);
+  if (gi_cell_skip(addr, nf, maturity.x)) { return; }
   let s = gi_surface(h, g, n, h.face_id);
-  let maturity = irc_lookup(s.addr, s.face);
-  if (gi_cell_skip(s.addr, s.face, maturity)) { return; }
-  var spp = min(gi_sample_base() * gi_sample_boost(maturity.n), GI_SPP_MAX);
+  var spp = min(gi_sample_base() * gi_sample_boost(maturity.x), GI_SPP_MAX);
   if (gi_u.flags.w > 0.5) { spp = min(gi_sample_base(), 1u); }
   let seed0 = gi_mix(seed + 0x3C6EF372u);
   atomicAdd(&gi_stats[GI_STAT_RAYS], spp);
@@ -1938,8 +1949,8 @@ fn gi_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     indirect = indirect + gi_leaf_indirect(s, gi_mix(seed0 + i * 0x9E3779B1u));
   }
   indirect = indirect / f32(spp);
-  if (maturity.conf > 0.5) {
-    let base = dot(maturity.e, GI_LUMA);
+  if (maturity.y > 0.5) {
+    let base = dot(irc_lookup(s.addr, s.face).e, GI_LUMA);
     let il = dot(indirect, GI_LUMA);
     if (base > 1e-5 && il > base * GI_SAMPLE_CLAMP) {
       indirect = indirect * (base * GI_SAMPLE_CLAMP / il);

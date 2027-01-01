@@ -72,57 +72,55 @@ fn res_unpack_n(a: u32, b: u32) -> vec3<f32> {
 
 fn res_load_prev(idx: u32) -> Res {
   let b = idx * RES_WORDS;
-  let flags = atomicLoad(&res_prev[b + RES_W_FLAGS]);
+  let flags = res_prev[b + RES_W_FLAGS];
+  if ((flags & RES_VALID) == 0u) { return res_none(); }
   var r = res_none();
-  r.valid = (flags & RES_VALID) != 0u;
-  r.y = vec3<f32>(bitcast<f32>(atomicLoad(&res_prev[b + RES_W_Y])),
-                  bitcast<f32>(atomicLoad(&res_prev[b + RES_W_Y + 1u])),
-                  bitcast<f32>(atomicLoad(&res_prev[b + RES_W_Y + 2u])));
-  r.le = rgb9e5_unpack(atomicLoad(&res_prev[b + RES_W_LE]));
-  r.nl = res_unpack_n(atomicLoad(&res_prev[b + RES_W_NL]),
-                      atomicLoad(&res_prev[b + RES_W_NL + 1u]));
-  r.pa = bitcast<f32>(atomicLoad(&res_prev[b + RES_W_PA]));
-  r.sum = vec3<f32>(bitcast<f32>(atomicLoad(&res_prev[b + RES_W_SUM])),
-                    bitcast<f32>(atomicLoad(&res_prev[b + RES_W_SUM + 1u])),
-                    bitcast<f32>(atomicLoad(&res_prev[b + RES_W_SUM + 2u])));
-  r.m = bitcast<f32>(atomicLoad(&res_prev[b + RES_W_M]));
-  r.vis = f32(atomicLoad(&res_prev[b + RES_W_VIS]));
-  r.rev = atomicLoad(&res_prev[b + RES_W_REV]);
-  r.k0 = atomicLoad(&res_prev[b + RES_W_K0]);
-  r.k1 = atomicLoad(&res_prev[b + RES_W_K1]);
-  r.x = vec3<f32>(bitcast<f32>(atomicLoad(&res_prev[b + RES_W_X])),
-                  bitcast<f32>(atomicLoad(&res_prev[b + RES_W_X + 1u])),
-                  bitcast<f32>(atomicLoad(&res_prev[b + RES_W_X + 2u])));
-  r.n = res_unpack_n(atomicLoad(&res_prev[b + RES_W_N]),
-                     atomicLoad(&res_prev[b + RES_W_N + 1u]));
+  r.valid = true;
+  r.y = vec3<f32>(bitcast<f32>(res_prev[b + RES_W_Y]),
+                  bitcast<f32>(res_prev[b + RES_W_Y + 1u]),
+                  bitcast<f32>(res_prev[b + RES_W_Y + 2u]));
+  r.le = rgb9e5_unpack(res_prev[b + RES_W_LE]);
+  r.nl = res_unpack_n(res_prev[b + RES_W_NL], res_prev[b + RES_W_NL + 1u]);
+  r.pa = bitcast<f32>(res_prev[b + RES_W_PA]);
+  r.sum = vec3<f32>(bitcast<f32>(res_prev[b + RES_W_SUM]),
+                    bitcast<f32>(res_prev[b + RES_W_SUM + 1u]),
+                    bitcast<f32>(res_prev[b + RES_W_SUM + 2u]));
+  r.m = bitcast<f32>(res_prev[b + RES_W_M]);
+  r.vis = f32(res_prev[b + RES_W_VIS]);
+  r.rev = res_prev[b + RES_W_REV];
+  r.k0 = res_prev[b + RES_W_K0];
+  r.k1 = res_prev[b + RES_W_K1];
+  r.x = vec3<f32>(bitcast<f32>(res_prev[b + RES_W_X]),
+                  bitcast<f32>(res_prev[b + RES_W_X + 1u]),
+                  bitcast<f32>(res_prev[b + RES_W_X + 2u]));
+  r.n = res_unpack_n(res_prev[b + RES_W_N], res_prev[b + RES_W_N + 1u]);
   return r;
 }
 
 fn res_load_tmp(idx: u32) -> Res {
   let b = idx * RES_WORDS;
-  let flags = atomicLoad(&res_tmp[b + RES_W_FLAGS]);
+  let flags = res_tmp[b + RES_W_FLAGS];
+  if ((flags & RES_VALID) == 0u) { return res_none(); }
   var r = res_none();
-  r.valid = (flags & RES_VALID) != 0u;
-  r.y = vec3<f32>(bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_Y])),
-                  bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_Y + 1u])),
-                  bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_Y + 2u])));
-  r.le = rgb9e5_unpack(atomicLoad(&res_tmp[b + RES_W_LE]));
-  r.nl = res_unpack_n(atomicLoad(&res_tmp[b + RES_W_NL]),
-                      atomicLoad(&res_tmp[b + RES_W_NL + 1u]));
-  r.pa = bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_PA]));
-  r.sum = vec3<f32>(bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_SUM])),
-                    bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_SUM + 1u])),
-                    bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_SUM + 2u])));
-  r.m = bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_M]));
-  r.vis = f32(atomicLoad(&res_tmp[b + RES_W_VIS]));
-  r.rev = atomicLoad(&res_tmp[b + RES_W_REV]);
-  r.k0 = atomicLoad(&res_tmp[b + RES_W_K0]);
-  r.k1 = atomicLoad(&res_tmp[b + RES_W_K1]);
-  r.x = vec3<f32>(bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_X])),
-                  bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_X + 1u])),
-                  bitcast<f32>(atomicLoad(&res_tmp[b + RES_W_X + 2u])));
-  r.n = res_unpack_n(atomicLoad(&res_tmp[b + RES_W_N]),
-                     atomicLoad(&res_tmp[b + RES_W_N + 1u]));
+  r.valid = true;
+  r.y = vec3<f32>(bitcast<f32>(res_tmp[b + RES_W_Y]),
+                  bitcast<f32>(res_tmp[b + RES_W_Y + 1u]),
+                  bitcast<f32>(res_tmp[b + RES_W_Y + 2u]));
+  r.le = rgb9e5_unpack(res_tmp[b + RES_W_LE]);
+  r.nl = res_unpack_n(res_tmp[b + RES_W_NL], res_tmp[b + RES_W_NL + 1u]);
+  r.pa = bitcast<f32>(res_tmp[b + RES_W_PA]);
+  r.sum = vec3<f32>(bitcast<f32>(res_tmp[b + RES_W_SUM]),
+                    bitcast<f32>(res_tmp[b + RES_W_SUM + 1u]),
+                    bitcast<f32>(res_tmp[b + RES_W_SUM + 2u]));
+  r.m = bitcast<f32>(res_tmp[b + RES_W_M]);
+  r.vis = f32(res_tmp[b + RES_W_VIS]);
+  r.rev = res_tmp[b + RES_W_REV];
+  r.k0 = res_tmp[b + RES_W_K0];
+  r.k1 = res_tmp[b + RES_W_K1];
+  r.x = vec3<f32>(bitcast<f32>(res_tmp[b + RES_W_X]),
+                  bitcast<f32>(res_tmp[b + RES_W_X + 1u]),
+                  bitcast<f32>(res_tmp[b + RES_W_X + 2u]));
+  r.n = res_unpack_n(res_tmp[b + RES_W_N], res_tmp[b + RES_W_N + 1u]);
   return r;
 }
 
@@ -130,58 +128,53 @@ fn res_store_tmp(idx: u32, r: Res) {
   let b = idx * RES_WORDS;
   let n0 = res_pack_n(r.n);
   let nl = res_pack_n(r.nl);
-  var flags = 0u;
-  if (r.valid) { flags = flags | RES_VALID; }
-  atomicStore(&res_tmp[b + RES_W_Y], bitcast<u32>(r.y.x));
-  atomicStore(&res_tmp[b + RES_W_Y + 1u], bitcast<u32>(r.y.y));
-  atomicStore(&res_tmp[b + RES_W_Y + 2u], bitcast<u32>(r.y.z));
-  atomicStore(&res_tmp[b + RES_W_LE], rgb9e5_pack(r.le));
-  atomicStore(&res_tmp[b + RES_W_NL], nl.x);
-  atomicStore(&res_tmp[b + RES_W_NL + 1u], nl.y);
-  atomicStore(&res_tmp[b + RES_W_PA], bitcast<u32>(r.pa));
-  atomicStore(&res_tmp[b + RES_W_SUM], bitcast<u32>(r.sum.x));
-  atomicStore(&res_tmp[b + RES_W_SUM + 1u], bitcast<u32>(r.sum.y));
-  atomicStore(&res_tmp[b + RES_W_SUM + 2u], bitcast<u32>(r.sum.z));
-  atomicStore(&res_tmp[b + RES_W_M], bitcast<u32>(r.m));
-  atomicStore(&res_tmp[b + RES_W_VIS], u32(r.vis));
-  atomicStore(&res_tmp[b + RES_W_REV], r.rev);
-  atomicStore(&res_tmp[b + RES_W_K0], r.k0);
-  atomicStore(&res_tmp[b + RES_W_K1], r.k1);
-  atomicStore(&res_tmp[b + RES_W_X], bitcast<u32>(r.x.x));
-  atomicStore(&res_tmp[b + RES_W_X + 1u], bitcast<u32>(r.x.y));
-  atomicStore(&res_tmp[b + RES_W_X + 2u], bitcast<u32>(r.x.z));
-  atomicStore(&res_tmp[b + RES_W_N], n0.x);
-  atomicStore(&res_tmp[b + RES_W_N + 1u], n0.y);
-  atomicStore(&res_tmp[b + RES_W_FLAGS], flags);
-  atomicStore(&res_tmp[b + RES_W_FLAGS + 1u], 0u);
-  atomicStore(&res_tmp[b + RES_W_FLAGS + 2u], 0u);
+  res_tmp[b + RES_W_Y] = bitcast<u32>(r.y.x);
+  res_tmp[b + RES_W_Y + 1u] = bitcast<u32>(r.y.y);
+  res_tmp[b + RES_W_Y + 2u] = bitcast<u32>(r.y.z);
+  res_tmp[b + RES_W_LE] = rgb9e5_pack(r.le);
+  res_tmp[b + RES_W_NL] = nl.x;
+  res_tmp[b + RES_W_NL + 1u] = nl.y;
+  res_tmp[b + RES_W_PA] = bitcast<u32>(r.pa);
+  res_tmp[b + RES_W_SUM] = bitcast<u32>(r.sum.x);
+  res_tmp[b + RES_W_SUM + 1u] = bitcast<u32>(r.sum.y);
+  res_tmp[b + RES_W_SUM + 2u] = bitcast<u32>(r.sum.z);
+  res_tmp[b + RES_W_M] = bitcast<u32>(r.m);
+  res_tmp[b + RES_W_VIS] = u32(r.vis);
+  res_tmp[b + RES_W_REV] = r.rev;
+  res_tmp[b + RES_W_K0] = r.k0;
+  res_tmp[b + RES_W_K1] = r.k1;
+  res_tmp[b + RES_W_X] = bitcast<u32>(r.x.x);
+  res_tmp[b + RES_W_X + 1u] = bitcast<u32>(r.x.y);
+  res_tmp[b + RES_W_X + 2u] = bitcast<u32>(r.x.z);
+  res_tmp[b + RES_W_N] = n0.x;
+  res_tmp[b + RES_W_N + 1u] = n0.y;
+  res_tmp[b + RES_W_FLAGS] = select(0u, RES_VALID, r.valid);
 }
 
 fn res_load_cur(idx: u32) -> Res {
   let b = idx * RES_WORDS;
-  let flags = atomicLoad(&res_cur[b + RES_W_FLAGS]);
+  let flags = res_cur[b + RES_W_FLAGS];
+  if ((flags & RES_VALID) == 0u) { return res_none(); }
   var r = res_none();
-  r.valid = (flags & RES_VALID) != 0u;
-  r.y = vec3<f32>(bitcast<f32>(atomicLoad(&res_cur[b + RES_W_Y])),
-                  bitcast<f32>(atomicLoad(&res_cur[b + RES_W_Y + 1u])),
-                  bitcast<f32>(atomicLoad(&res_cur[b + RES_W_Y + 2u])));
-  r.le = rgb9e5_unpack(atomicLoad(&res_cur[b + RES_W_LE]));
-  r.nl = res_unpack_n(atomicLoad(&res_cur[b + RES_W_NL]),
-                      atomicLoad(&res_cur[b + RES_W_NL + 1u]));
-  r.pa = bitcast<f32>(atomicLoad(&res_cur[b + RES_W_PA]));
-  r.sum = vec3<f32>(bitcast<f32>(atomicLoad(&res_cur[b + RES_W_SUM])),
-                    bitcast<f32>(atomicLoad(&res_cur[b + RES_W_SUM + 1u])),
-                    bitcast<f32>(atomicLoad(&res_cur[b + RES_W_SUM + 2u])));
-  r.m = bitcast<f32>(atomicLoad(&res_cur[b + RES_W_M]));
-  r.vis = f32(atomicLoad(&res_cur[b + RES_W_VIS]));
-  r.rev = atomicLoad(&res_cur[b + RES_W_REV]);
-  r.k0 = atomicLoad(&res_cur[b + RES_W_K0]);
-  r.k1 = atomicLoad(&res_cur[b + RES_W_K1]);
-  r.x = vec3<f32>(bitcast<f32>(atomicLoad(&res_cur[b + RES_W_X])),
-                  bitcast<f32>(atomicLoad(&res_cur[b + RES_W_X + 1u])),
-                  bitcast<f32>(atomicLoad(&res_cur[b + RES_W_X + 2u])));
-  r.n = res_unpack_n(atomicLoad(&res_cur[b + RES_W_N]),
-                     atomicLoad(&res_cur[b + RES_W_N + 1u]));
+  r.valid = true;
+  r.y = vec3<f32>(bitcast<f32>(res_cur[b + RES_W_Y]),
+                  bitcast<f32>(res_cur[b + RES_W_Y + 1u]),
+                  bitcast<f32>(res_cur[b + RES_W_Y + 2u]));
+  r.le = rgb9e5_unpack(res_cur[b + RES_W_LE]);
+  r.nl = res_unpack_n(res_cur[b + RES_W_NL], res_cur[b + RES_W_NL + 1u]);
+  r.pa = bitcast<f32>(res_cur[b + RES_W_PA]);
+  r.sum = vec3<f32>(bitcast<f32>(res_cur[b + RES_W_SUM]),
+                    bitcast<f32>(res_cur[b + RES_W_SUM + 1u]),
+                    bitcast<f32>(res_cur[b + RES_W_SUM + 2u]));
+  r.m = bitcast<f32>(res_cur[b + RES_W_M]);
+  r.vis = f32(res_cur[b + RES_W_VIS]);
+  r.rev = res_cur[b + RES_W_REV];
+  r.k0 = res_cur[b + RES_W_K0];
+  r.k1 = res_cur[b + RES_W_K1];
+  r.x = vec3<f32>(bitcast<f32>(res_cur[b + RES_W_X]),
+                  bitcast<f32>(res_cur[b + RES_W_X + 1u]),
+                  bitcast<f32>(res_cur[b + RES_W_X + 2u]));
+  r.n = res_unpack_n(res_cur[b + RES_W_N], res_cur[b + RES_W_N + 1u]);
   return r;
 }
 
@@ -190,34 +183,31 @@ fn res_direct(r: Res) -> vec3<f32> {
   return r.sum / r.m;
 }
 
-fn res_store_cur(idx: u32, r: Res) {  let b = idx * RES_WORDS;
+fn res_store_cur(idx: u32, r: Res) {
+  let b = idx * RES_WORDS;
   let n0 = res_pack_n(r.n);
   let nl = res_pack_n(r.nl);
-  var flags = 0u;
-  if (r.valid) { flags = flags | RES_VALID; }
-  atomicStore(&res_cur[b + RES_W_Y], bitcast<u32>(r.y.x));
-  atomicStore(&res_cur[b + RES_W_Y + 1u], bitcast<u32>(r.y.y));
-  atomicStore(&res_cur[b + RES_W_Y + 2u], bitcast<u32>(r.y.z));
-  atomicStore(&res_cur[b + RES_W_LE], rgb9e5_pack(r.le));
-  atomicStore(&res_cur[b + RES_W_NL], nl.x);
-  atomicStore(&res_cur[b + RES_W_NL + 1u], nl.y);
-  atomicStore(&res_cur[b + RES_W_PA], bitcast<u32>(r.pa));
-  atomicStore(&res_cur[b + RES_W_SUM], bitcast<u32>(r.sum.x));
-  atomicStore(&res_cur[b + RES_W_SUM + 1u], bitcast<u32>(r.sum.y));
-  atomicStore(&res_cur[b + RES_W_SUM + 2u], bitcast<u32>(r.sum.z));
-  atomicStore(&res_cur[b + RES_W_M], bitcast<u32>(r.m));
-  atomicStore(&res_cur[b + RES_W_VIS], u32(r.vis));
-  atomicStore(&res_cur[b + RES_W_REV], r.rev);
-  atomicStore(&res_cur[b + RES_W_K0], r.k0);
-  atomicStore(&res_cur[b + RES_W_K1], r.k1);
-  atomicStore(&res_cur[b + RES_W_X], bitcast<u32>(r.x.x));
-  atomicStore(&res_cur[b + RES_W_X + 1u], bitcast<u32>(r.x.y));
-  atomicStore(&res_cur[b + RES_W_X + 2u], bitcast<u32>(r.x.z));
-  atomicStore(&res_cur[b + RES_W_N], n0.x);
-  atomicStore(&res_cur[b + RES_W_N + 1u], n0.y);
-  atomicStore(&res_cur[b + RES_W_FLAGS], flags);
-  atomicStore(&res_cur[b + RES_W_FLAGS + 1u], 0u);
-  atomicStore(&res_cur[b + RES_W_FLAGS + 2u], 0u);
+  res_cur[b + RES_W_Y] = bitcast<u32>(r.y.x);
+  res_cur[b + RES_W_Y + 1u] = bitcast<u32>(r.y.y);
+  res_cur[b + RES_W_Y + 2u] = bitcast<u32>(r.y.z);
+  res_cur[b + RES_W_LE] = rgb9e5_pack(r.le);
+  res_cur[b + RES_W_NL] = nl.x;
+  res_cur[b + RES_W_NL + 1u] = nl.y;
+  res_cur[b + RES_W_PA] = bitcast<u32>(r.pa);
+  res_cur[b + RES_W_SUM] = bitcast<u32>(r.sum.x);
+  res_cur[b + RES_W_SUM + 1u] = bitcast<u32>(r.sum.y);
+  res_cur[b + RES_W_SUM + 2u] = bitcast<u32>(r.sum.z);
+  res_cur[b + RES_W_M] = bitcast<u32>(r.m);
+  res_cur[b + RES_W_VIS] = u32(r.vis);
+  res_cur[b + RES_W_REV] = r.rev;
+  res_cur[b + RES_W_K0] = r.k0;
+  res_cur[b + RES_W_K1] = r.k1;
+  res_cur[b + RES_W_X] = bitcast<u32>(r.x.x);
+  res_cur[b + RES_W_X + 1u] = bitcast<u32>(r.x.y);
+  res_cur[b + RES_W_X + 2u] = bitcast<u32>(r.x.z);
+  res_cur[b + RES_W_N] = n0.x;
+  res_cur[b + RES_W_N + 1u] = n0.y;
+  res_cur[b + RES_W_FLAGS] = select(0u, RES_VALID, r.valid);
 }
 
 fn res_store_next(idx: u32, r: Res) {
@@ -225,6 +215,14 @@ fn res_store_next(idx: u32, r: Res) {
     res_store_cur(idx, r);
   } else {
     res_store_tmp(idx, r);
+  }
+}
+
+fn res_clear_next(idx: u32) {
+  if (RES_SPATIAL_TAPS == 0u) {
+    res_cur[idx * RES_WORDS + RES_W_FLAGS] = 0u;
+  } else {
+    res_tmp[idx * RES_WORDS + RES_W_FLAGS] = 0u;
   }
 }
 

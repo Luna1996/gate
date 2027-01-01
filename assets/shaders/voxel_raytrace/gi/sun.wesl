@@ -7,7 +7,7 @@ import package::world::{face_normal_world, surface_offset, world_trace_medium_sc
 
 const SUN_GOLDEN: f32 = 2.39996323;
 const SUN_T_MAX: f32 = 3072.0;
-const SUN_CACHE_REFRESH: u32 = 16u;
+const SUN_CACHE_REFRESH: u32 = 64u;
 
 struct SunRay {
   vis: f32,

@@ -256,3 +256,13 @@ VolumeGrid ── AABB/体素快照 ──通道──▶ RtWorld (BLAS/TLAS + �
 - 性能（非 profile `build-fast`，`GATE_BENCH=1`、`GATE_TRACY=0`，vsync off）：俯视机位 `config.aerial.bak`（y=12000、pitch=1.15）PACE 78–83 fps（基线 32 chunk 约 82 fps，性能不降）；用户机位 `config.user.bak` PACE 95–101 fps（基线 115–118 fps，差异来自 GPU 时钟波动/窗口大小，画面正常）。运行无错误、无黑水或空洞。
 - 验证图像：俯视 `data/graded4_a.png`、`data/g4_long3_a.png`、用户机位 `data/user_view40_a.png`；与 32 chunk 基线 `data/aerial_fp_a.png` 相比全图平均差 0.0113（8.3% 像素差 >0.05，含水面时间动画/GI 收敛）；径向拉普拉斯锐度剖面 100–850 m 新旧基本一致，≥900 m 新图细节更高（例 1124 m：37.7→48.7）；高通增强图 `data/graded4_a_hp.png` 与 `data/aerial_fp_a_hp.png` 对照未见清晰锐度环。残余的远场 2 m 内容格边界仍存在于 608 m 之外，属于远场 LOD 设计本身。
 - 收尾：`cargo fmt --all -- --check`、`cargo clippy --profile build-fast --workspace --all-targets --all-features -- -D warnings` 通过；`data/config.toml` 已恢复为用户配置（`data/config.user.bak`）。
+
+### 帧率五轮：4K 原生（2027-01-01）
+
+- 基准与终态（RTX 3070、MC 存档机位、DLSS 关、vsync 关、`GATE_BENCH=1`、`GATE_TRACY=0`；终态为 profile 构建逐 pass 数据）：3840×2160 基线 GPU 121–126 ms/帧、PACE 7.3–7.9 fps；终态 GPU 48.2–48.6 ms/帧、PACE 20.0 fps。1280×720 终态 GPU 约 11 ms、PACE 78.7–81.4 fps。
+- 4K 修复：`dda_glass` 原按「像素/64」派发 1D 组，3840×2160 下 129600 组超过 65535 上限直接校验失败；改为按像素数缩放的固定上限组数（4K 8100 组）并配合 stride 循环。`dda_refl` 同样按像素数提高组数（4K 4096 组），实测 `dda_refl` 9.6→5.4–6.8 ms、`dda_glass` 11.5→7.8 ms。
+- `GiSettings::irc_slots` 改为按渲染像素缩放并放开上限到 8M（720p 2M、1080p 4M、1440p/4K 8M）；原按 GI 网格缩放且上限 2M，4K 下每帧约 30 万次 IRC 写满丢弃，太阳缓存与 GI 反复失效。4K 下 `gi_gather` 38–43→1.8–4.5 ms、`sun_gather` 21→3.9–4.1 ms。
+- GI 采样网格增加 480×270 上限（`div_for`：4K 用 1/8、1440p 用 1/6，1080p/720p 仍为 1/4），`gi_jitter` 支持非 2 的幂除数；`GI_SPP_MAX` 8→4、`GI_SPP_EASE_N` 192→64。静止收敛按采样网格的帧数计，单帧射线更少（4K 稳态约 2.6 万条/帧）；4K 的 GI 世界缓存角分辨率相当于 1080p 的 1/4，这是相对 4K 1/4 的可见画质折衷。
+- `SUN_CACHE_REFRESH` 16→64：只影响流式几何变化后的软影刷新延迟；编辑/光照变化仍由 `light_rev` 立即失效重建。反射链权重亮度低于 0.004 时提前终止（单次反射贡献 <0.4%）。
+- ReSTIR 缓冲（`res_prev/tmp/cur`）改为非原子读写，无效 texel 只清有效位、读取在无效标志处早退；`irc_maturity` 只取成熟度与置信度，跳过判定放在材质读取之前。DLSS 关闭时 `dlss_mvec/depth` 与 `gbuf_*` 分配为 1×1 且着色跳过写入（DLSS 开启时按 `gbuf_full` 重建全尺寸纹理），4K 省约 360 MB 显存与每帧约 300 MB 写带宽。反射请求缓冲上限 4×像素→`min(2×像素, 8M)`（4K 约 0.4 GB）；MC 机位实际请求约 20 万条。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --profile build-fast --workspace --all-targets --all-features -- -D warnings` 通过；`sh tools/build-dlss.sh build-fast` 通过；720p 截图与优化前肉眼一致；4K 运行无 validation error。RTX 3070 为 8 GB 显存，4K+8M IRC 峰值接近 7.8 GB。

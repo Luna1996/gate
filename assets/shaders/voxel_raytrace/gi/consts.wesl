@@ -44,11 +44,11 @@ const SUN_SLOTS: u32 = 16u;
 const SUN_SPP: u32 = 4u;
 const SUN_DIV: u32 = 2u;
 
-const GI_SPP_MAX: u32 = 8u;
+const GI_SPP_MAX: u32 = 4u;
 const GI_NEE_STATIC: u32 = 2u;
 const GI_SPP_BOOST_N0: f32 = 8.0;
 const GI_SPP_BOOST_N1: f32 = 64.0;
-const GI_SPP_EASE_N: f32 = 192.0;
+const GI_SPP_EASE_N: f32 = 64.0;
 
 const RES_WORDS: u32 = 24u;
 

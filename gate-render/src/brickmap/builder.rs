@@ -1310,8 +1310,8 @@ impl VolumesBuilder {
       }
       if compact {
         self.slot_free.retain(|(base, _)| (*base as usize) < seg);
-        for i in 1..n {
-          self.slot_tree[i] = (0, 0);
+        for slot in self.slot_tree.iter_mut().take(n).skip(1) {
+          *slot = (0, 0);
         }
         self.page_hi[1] = 0;
         for (i, &need) in needs.iter().enumerate().skip(1) {

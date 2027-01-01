@@ -219,9 +219,9 @@ struct FogUniform {
 @group(5) @binding(4) var<storage, read_write> lt_node: array<atomic<u32>>;
 @group(5) @binding(5) var<storage, read_write> lt_node_key: array<atomic<u32>>;
 @group(5) @binding(6) var<storage, read_write> gi_stats: array<atomic<u32>>;
-@group(5) @binding(7) var<storage, read_write> res_prev: array<atomic<u32>>;
-@group(5) @binding(8) var<storage, read_write> res_tmp: array<atomic<u32>>;
-@group(5) @binding(9) var<storage, read_write> res_cur: array<atomic<u32>>;
+@group(5) @binding(7) var<storage, read_write> res_prev: array<u32>;
+@group(5) @binding(8) var<storage, read_write> res_tmp: array<u32>;
+@group(5) @binding(9) var<storage, read_write> res_cur: array<u32>;
 @group(5) @binding(10) var<storage, read_write> gi_merge_req: array<atomic<u32>>;
 @group(5) @binding(11) var<storage, read_write> lt_event: array<atomic<u32>>;
 @group(5) @binding(12) var<storage, read_write> irc_dirty_mark: array<atomic<u32>>;

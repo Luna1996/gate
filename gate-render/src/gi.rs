@@ -47,9 +47,13 @@ impl GiSettings {
 
   pub const GI_SIZE_REF_PX: u64 = 320 * 180;
 
+  pub const IRC_RENDER_REF_PX: u64 = 1280 * 720;
+
+  pub const GI_GRID_MAX: UVec2 = UVec2::new(480, 270);
+
   pub const IRC_SLOTS_MIN: u32 = 1 << 21;
 
-  pub const IRC_SLOTS_MAX: u32 = 1 << 21;
+  pub const IRC_SLOTS_MAX: u32 = 1 << 23;
 
   pub fn div(&self) -> u32 {
     self.gi_div.clamp(1, 8)
@@ -63,15 +67,21 @@ impl GiSettings {
     self.emit_gain.clamp(0.0, 64.0)
   }
 
-  pub fn gi_size(&self, render_size: UVec2) -> UVec2 {
+  pub fn div_for(&self, render_size: UVec2) -> u32 {
     let d = self.div();
+    let need =
+      render_size.x.div_ceil(Self::GI_GRID_MAX.x).max(render_size.y.div_ceil(Self::GI_GRID_MAX.y));
+    d.max(need).clamp(1, 16)
+  }
+
+  pub fn gi_size(&self, render_size: UVec2) -> UVec2 {
+    let d = self.div_for(render_size);
     UVec2::new((render_size.x / d).max(1), (render_size.y / d).max(1))
   }
 
   pub fn irc_slots(&self, render_size: UVec2) -> u32 {
-    let gi = self.gi_size(render_size);
-    let px = gi.x as u64 * gi.y as u64;
-    let k = (px / Self::GI_SIZE_REF_PX).max(1);
+    let px = render_size.x as u64 * render_size.y as u64;
+    let k = (px / Self::IRC_RENDER_REF_PX).max(1);
     (Self::IRC_SLOTS_MIN as u64 * k).min(Self::IRC_SLOTS_MAX as u64) as u32
   }
 }
@@ -240,7 +250,8 @@ impl GiGpu {
       self.uniform.write_buffer(device, queue);
     }
     let slots = settings.irc_slots(render_size);
-    let slots_tag = slots as u64 | ((settings.div() as u64) << 40);
+    let div = settings.div_for(render_size);
+    let slots_tag = slots as u64 | ((div as u64) << 40);
     if self.slots_tag == slots_tag {
       return;
     }
@@ -287,7 +298,7 @@ impl GiGpu {
       slots as f64 * c.irc_words as f64 * 4.0 / 1048576.0,
       slots as f64 * 2.0 * 4.0 / 1048576.0,
       LT_SLOTS,
-      settings.div(),
+      div,
     );
   }
 
@@ -566,7 +577,7 @@ fn prepare_gi(p: PrepareGiParams) {
     ),
     flags: Vec4::new(
       if settings.nee { 1.0 } else { 0.0 },
-      settings.div() as f32,
+      settings.div_for(render_size) as f32,
       if light_jump { 1.0 } else { 0.0 },
       if moved { 1.0 } else { 0.0 },
     ),
